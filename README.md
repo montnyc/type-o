@@ -1,10 +1,16 @@
 # Type O
 
+![The words "Slow and steady" typed four times, faster each time. The first line is crisp. Each line below is heavier, and the last one is in capitals, splattered and still red.](images/bleed.png)
+
 Type O is a Markdown editor for the Mac. You write in plain text, and the page looks like ink printed on paper.
 The faster you type, the more the ink bleeds. Capitals and exclamation marks land harder.
 This is only how the page looks: the file stays plain Markdown. The bleed is kept in a small file of its own, so it is still there when you open the note again.
 To stop all of this, click the drop in the toolbar and turn off "Fresh ink spreads".
 It is written in [Blood](https://blood-lang.org) 0.0.20.
+
+![Type O in light mode: the note list, the toolbar and a note with a highlight, to-dos, a quote and a picture](images/light.png)
+
+![The same window in dark mode](images/dark.png)
 
 ## Build and run
 
@@ -16,7 +22,7 @@ You need a Mac with macOS 15 or later, the Xcode command line tools, and `blood`
 You can run `make_app.sh` again at any time. It replaces the old app only when the new one has passed every check.
 Quit Type O before you rebuild.
 
-The app is signed for this Mac only, not by a registered developer. Another Mac will refuse it at first.
+The script builds the app on your own Mac and uses no Apple developer account. If you copy the finished app to a different Mac, macOS will block it until you allow it there.
 After a rebuild, macOS may ask again if Type O can use your Documents folder.
 
 ## Test
@@ -50,6 +56,8 @@ To try the app without touching your own notes, set `TYPEO_DIR` to an empty fold
 - An exported web page or image leaves out what a camera stores in a photo, such as where it was taken. The copy in your notes folder keeps it.
 
 ## Spelling
+
+![A misspelled word is marked, with a small menu of corrections below it](images/spelling.png)
 
 - Type O uses the Mac's own spelling checker, in the languages it knows. Nothing leaves the Mac.
 - Click an underlined word to replace it. "Learn spelling" teaches the word to the whole Mac.

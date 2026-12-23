@@ -1,10 +1,16 @@
 /// Ink on paper. A glyph lands as a sharp wet shape. The paper pulls the ink outwards along its
-/// fibers, so the edge swells and feathers, a faint halo of water runs ahead of it, and the
-/// pigment settles unevenly in the middle.
+/// fibers, so the edge swells and feathers, and the pigment settles unevenly in the middle. A letter
+/// that takes a lot of ink stays solid. It grows fatter and its edge wanders.
 namespace typeo.ink
 
 /// Side of the square noise tiles. A power of two, so wrapping is a mask.
 pub const TILE: u64 = 512
+/// The paper holds ink that runs this many pixels. Past that the letter swells and its edge wanders.
+priv const HOLDS: f32 = 2.2
+/// How far the wobble reaches, as a share of how far the ink has run.
+priv const WOBBLE: f32 = 0.45
+/// How much fatter the heaviest ink makes a stroke, however small the letter is.
+priv const HEAVY: f32 = 0.07
 priv const MASK: u64 = 511
 
 @derive(Copy, Eq)
@@ -333,7 +339,38 @@ priv fn hang4(far: [f32], above: u64, x: u64, sag: u64, until: u64) -> simd<f32,
 }
 
 /// What each column of the strip has in common from top to bottom, worked out once.
-struct Columns { k: Vec<f32>, seep: Vec<f32>, lo: Vec<f32>, hi: Vec<f32>, r: Vec<f32>, g: Vec<f32>, b: Vec<f32>, weight: Vec<f32> }
+struct Columns { k: Vec<f32>, seep: Vec<f32>, lo: Vec<f32>, hi: Vec<f32>, r: Vec<f32>, g: Vec<f32>, b: Vec<f32>, weight: Vec<f32>, big: Vec<f32> }
+
+/// Wobbles the letters before the ink runs, so their edges swell here and hold back there. The
+/// wobble belongs to the spot on the page, so no two letters match and each looks the same every time.
+priv fn Sheet.wobble(mut s: Sheet, g: Grain, ox: u64, oy: u64, from: u64, until: u64) {
+    let w = s.w
+    let last_x = (w - 2).to_f32()
+    let last_y = (s.h - 2).to_f32()
+    for y in 0..s.h {
+        let ty = ((y + oy) & MASK) * TILE
+        let ly = ((y + oy + 211) & MASK) * TILE
+        for x in from..until {
+            let at = y * w + x
+            let far = big_of(s.spread[x]) * s.spread[x] * WOBBLE
+            if far <= 0.0 { s.near[at] = s.cover[at]; continue }
+            let fx = x.to_f32() + g.mottle[ty + ((x + ox) & MASK)] * far
+            let fy = y.to_f32() + g.mottle[ly + ((x + ox + 97) & MASK)] * far
+            let px = if fx < 0.0 { 0.0f32 } else if fx > last_x { last_x } else { fx }
+            let py = if fy < 0.0 { 0.0f32 } else if fy > last_y { last_y } else { fy }
+            let i = py.to_u64() * w + px.to_u64()
+            let (ax, ay) = (px - px.to_u64().to_f32(), py - py.to_u64().to_f32())
+            let top = s.cover[i] + (s.cover[i + 1] - s.cover[i]) * ax
+            let low = s.cover[i + w] + (s.cover[i + w + 1] - s.cover[i + w]) * ax
+            s.near[at] = top + (low - top) * ay
+        }
+    }
+    for y in 0..s.h { for x in from..until { s.cover[y * w + x] = s.near[y * w + x] } }
+}
+
+/// 0 for body text, toward 1 as a letter takes more ink than its paper can hold.
+@inline(always)
+priv fn big_of(spread: f32) -> f32 { unit((spread - HOLDS) / 2.6) }
 
 /// Lets the ink run, then writes straight-alpha RGBA. `ox`, `oy` place the strip on the page, so
 /// the same fibers always pull the same way.
@@ -343,26 +380,38 @@ pub fn Sheet.soak(mut s: Sheet, g: Grain, flow: Flow, ox: u64, oy: u64, mut out:
     std.Vec.resize_u8(mut out, w * s.h * 4, 0)
     let most: f32 = 0.0
     for v in s.spread { if v > most { most = v } }
-    let near_r: u64 = if most < 1.2 { 1 } else { (most * 0.72 + 0.5).to_u64() }
+    // Body text typed calmly blurs by one pixel. More ink blurs further, a little at a time.
+    let blur: f32 = if most * 0.72 > 1.18 { most * 0.72 - 0.18 } else { 1.0 }
+    let near_r = blur.to_u64()
+    let between = blur - near_r.to_f32()
+    let full: f32 = if most * 0.72 > 1.0 { most * 0.99 } else { 1.38 }
     let far_r = (most * 1.5 + 2.0).to_u64()
     let sag = (most * 0.8).to_u64()
     // Ink cannot get further than this from where it was laid.
-    let reach = near_r + far_r + sag + 4
+    let reach = near_r + 1 + far_r + sag + 4
     let from: u64 = if s.left > reach { s.left - reach } else { 0 }
     let until: u64 = if s.right + reach < w { s.right + reach } else { w }
     // No strip is narrower than one letter, so there are always four columns to take together.
     if from + 4 > until { return }
+    if most > HOLDS && s.h > 2 { s.wobble(g, ox, oy, from, until) }
     soften(s.cover.view_of(), mut s.swap, mut s.near, w, s.h, near_r, from, until)
+    if between > 0.02 {
+        // A blur is a whole number of pixels wide, so the sizes between are a mix of two.
+        soften(s.cover.view_of(), mut s.swap, mut s.far, w, s.h, near_r + 1, from, until)
+        for y in 0..s.h { for x in from..until { let at = y * w + x; s.near[at] = s.near[at] + (s.far[at] - s.near[at]) * between } }
+    }
     soften(s.near.view_of(), mut s.swap, mut s.far, w, s.h, far_r, from, until)
 
     let n = until - from
-    let c = Columns { k: Vec.with_capacity(n), seep: Vec.with_capacity(n), lo: Vec.with_capacity(n), hi: Vec.with_capacity(n), r: Vec.with_capacity(n), g: Vec.with_capacity(n), b: Vec.with_capacity(n), weight: Vec.with_capacity(n) }
+    let c = Columns { k: Vec.with_capacity(n), seep: Vec.with_capacity(n), lo: Vec.with_capacity(n), hi: Vec.with_capacity(n), r: Vec.with_capacity(n), g: Vec.with_capacity(n), b: Vec.with_capacity(n), weight: Vec.with_capacity(n), big: Vec.with_capacity(n) }
     for x in from..until {
         // 0 while dry, toward 1 as the ink runs. Small text must keep its counters open.
-        let k = unit(s.spread[x] / (near_r.to_f32() * 1.6))
+        let k = unit(s.spread[x] / full)
         // Swell: a lower threshold lets the edge move outwards. Feather: fibers shift it.
-        let mid = 0.5 - 0.25 * k * flow.thirst
-        let soft = 0.42 - 0.22 * k
+        let big = big_of(s.spread[x])
+        c.big.push(big)
+        let mid = 0.5 - (0.25 * k + 0.05 * big + HEAVY * s.seep[x]) * flow.thirst
+        let soft = 0.42 - 0.22 * k - 0.09 * big
         let tone = s.tone[x].to_u64()
         let ink = flow.inks[tone]
         let d = s.damp[x]
@@ -396,18 +445,24 @@ pub fn Sheet.soak(mut s: Sheet, g: Grain, flow: Flow, ox: u64, oy: u64, mut out:
                 let fiber = tile4(g.fiber.view_of(), ty, x + ox)
                 let mottle = tile4(g.mottle.view_of(), ty, x + ox)
                 let near = std.simd.f32x4.load_slice(s.near.view_of(), line + x)
+                let big = std.simd.f32x4.load_slice(c.big.view_of(), i)
                 let field = sharp + (near - sharp) * k
-                let edge = field + (fiber * all4(0.26) + mottle * all4(0.10)) * k * thirst
+                let edge = field + (fiber * (all4(0.26) - all4(0.18) * big) + mottle * (all4(0.10) + all4(0.06) * big)) * k * thirst
                 let body = smooth4(std.simd.f32x4.load_slice(c.lo.view_of(), i), std.simd.f32x4.load_slice(c.hi.view_of(), i), edge)
                 // Do not let a stray fiber paint where no ink was near.
                 body = std.simd.f32x4.select(near < all4(0.02), body * near * all4(50.0), body)
                 // Wet ink also sags, so the halo hangs below the stroke and to its left.
                 let haze = far
                 if y > sag { haze = std.simd.f32x4.max(hang4(s.far.view_of(), above, x, sag, until), far) }
+                // A wet stroke stains the paper right beside it, not in a ring around it.
+                haze = haze + (near * all4(0.80) + haze * all4(0.20) - haze) * big
                 let halo = haze * haze * (all4(1.25) + all4(0.50) * fiber + all4(0.7) * mottle) * k * all4(flow.bleed) * std.simd.f32x4.load_slice(c.seep.view_of(), i)
+                halo = halo * (one - big * (one - all4(0.95) * unit4(all4(0.30) + mottle * all4(2.1))))
                 // Pigment pools at the rim and thins in the middle of a stroke.
                 let core = smooth4(all4(0.72), one, near)
                 let pool = all4(0.93) - all4(0.10) * core * k + mottle * all4(0.34) * (all4(0.35) + all4(0.65) * k)
+                // A soaked stroke is solid, and only a little paler in the middle.
+                pool = pool + (one - all4(0.09) * core + mottle * all4(0.12) - pool) * big
                 let a = unit4(body * unit4(pool) + unit4(halo) * (one - body))
                 let deep = one - all4(0.20) * unit4(mottle * all4(1.6) + all4(0.2)) * k
                 let red = byte4(std.simd.f32x4.load_slice(c.r.view_of(), i) * deep)

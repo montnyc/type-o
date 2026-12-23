@@ -24,3 +24,27 @@ test "extra ink bleeds further, and always in the letter's own color" {
     }
     assert sums[1] > sums[0]
 }
+
+test "each step up in ink leaves more on the page" {
+    let g = Grain.new(7)
+    let own = Rgb { r: 20, g: 20, b: 20 }
+    let flow = Flow { inks: [own, own, own, own, own, own, own, own, own], weights: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], fresh: own, bleed: 0.5, thirst: 1.0 }
+    // How far ink runs in body text and in large type when it is typed calmly.
+    for calm in [1.1f32, 1.6f32, 2.0f32, 2.4f32, 2.95f32] {
+        let before: u64 = 0
+        for step in 0..=10u64 {
+            let load = step.to_f32() / 10.0
+            let s = Sheet.new()
+            s.reset(400, 90)
+            for i in 0..10u64 { let x = (20 + i * 36).to_i64(); s.bar(x, x + 6, 25, 65, 1.0); s.bar(x, x + 18, 25, 31, 1.0) }
+            s.wet(0, 400, calm * (1.0 + 1.5 * load))
+            if load > 0.0 { s.flood(0, 400, load) }
+            let out: Vec<u8> = []
+            s.soak(g, flow, 0, 0, mut out)
+            let sum: u64 = 0
+            for i in 0..(out.len() / 4) { sum += out[i * 4 + 3].to_u64() }
+            assert sum > before
+            before = sum
+        }
+    }
+}

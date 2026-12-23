@@ -21,14 +21,14 @@ After a rebuild, macOS may ask again if Type O can use your Documents folder.
 
 ## Test
 
-    blood check main.blood
+    blood check src/main.blood
     blood test
 
 To try the app without touching your own notes, set `TYPEO_DIR` to an empty folder:
 
     TYPEO_DIR=/tmp/typeo-try "Type O.app/Contents/MacOS/typeo"
 
-`drive.blood` can play clicks and keys from a file in a hidden window. The top of that file lists the commands.
+`tools/drive.blood` can play clicks and keys from a file in a hidden window. The top of that file lists the commands.
 
 ## Where the notes live
 

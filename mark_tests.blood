@@ -1,0 +1,104 @@
+namespace typeo.mark
+
+priv fn flags_of(line: str, word: str) -> u32 {
+    let at = line.find(word) ?? 9999
+    for sp in read(line, false).spans { if at >= sp.from && at < sp.to { return sp.flags } }
+    4096
+}
+
+test "spans always cover the whole line in order" {
+    for line in ["a **b** _c_ `d` ==e== ~~f~~ [g](h) #i/j http://k.l", "**open", "= == ===", "- [x] **done**", "\\*no\\*", "héllo **wörld** 🟢"] {
+        let at: u64 = 0
+        for sp in read(line, false).spans { assert sp.from == at; at = sp.to }
+        assert at == line.len()
+    }
+}
+
+test "inline styles land on the words inside them" {
+    assert flags_of("a **bold** b", "bold") == BOLD
+    assert flags_of("a **bold** b", "**") == BOLD | SYNTAX
+    assert flags_of("an *it* b", "it*") == ITALIC
+    assert flags_of("**a *both* b**", "both") == BOLD | ITALIC
+    assert flags_of("~~gone~~", "gone") == STRIKE
+    assert flags_of("snake_case_name", "case") == 0
+    assert flags_of("2 * 3 * 4", "3") == 0
+    assert flags_of("`**raw**`", "raw") == CODE
+}
+
+test "highlighter colors use the emoji and hide it as syntax" {
+    assert flags_of("==plain==", "plain") == PEN
+    assert flags_of("==🔵sea==", "sea") == PEN | (5 << PEN_SHIFT)
+    assert flags_of("==🔵sea==", "🔵") & SYNTAX != 0
+}
+
+test "line kinds" {
+    assert read("## Two", false).kind == .Heading { level: 2 }
+    assert read("##Two", false).kind == .Body
+    assert read("- [ ] a", false).kind == .Task { done: false }
+    assert read("  - [X] a", false).kind == .Task { done: true }
+    assert read("- a", false).kind == .Bullet
+    assert read("12. a", false).kind == .Number
+    assert read("> a", false).kind == .Quote
+    assert read("---", false).kind == .Rule
+    assert read("```swift", false).kind == .Fence
+    assert read("# not a heading", true).kind == .Code
+}
+
+test "tags skip numbers, headings and code" {
+    let t = tags("# Title\n#work/plan and #12 #ideas\n```\n#nope\n```\n#work/plan")
+    assert t.len() == 2
+    assert t[0] == "work/plan"
+    assert t[1] == "ideas"
+}
+
+test "a click inside a link finds its address" {
+    assert (link_at("see [the *site*](https://a.b) ok", 8) ?? "") == "https://a.b"
+    assert (link_at("see https://c.d ok", 9) ?? "") == "https://c.d"
+    assert link_at("see [x](y) ok", 12) is .None
+}
+
+test "bold and italic can start or end together" {
+    for text in ["***both***", "**bold *both***"] {
+        let l = typeo.mark.read(text, false)
+        let shown: str = ""
+        let deep: str = ""
+        for sp in l.spans {
+            if sp.flags & typeo.mark.SYNTAX != 0 { continue }
+            shown.push(text[sp.from..sp.to])
+            if sp.flags & (typeo.mark.BOLD | typeo.mark.ITALIC) == (typeo.mark.BOLD | typeo.mark.ITALIC) { deep.push(text[sp.from..sp.to]) }
+        }
+        assert deep == "both"
+        assert !shown.contains("*")
+    }
+}
+
+test "code between three backticks on one line does not open a fence" {
+    assert read("```let x = 1``` is code", false).kind == .Body
+    assert tags("```x```\n#after").len() == 1
+}
+
+test "stars that open together close in either order" {
+    assert flags_of("***a** b*", "a") == BOLD | ITALIC
+    assert flags_of("***a** b*", "b") == ITALIC
+    assert flags_of("***a* b**", "a") == BOLD | ITALIC
+    assert flags_of("***a* b**", "b") == BOLD
+}
+
+test "marks inside headings, quotes and done to-dos are read, not shown as letters" {
+    assert flags_of("# a **b** c", "**") & SYNTAX != 0
+    assert flags_of("> a *b* c", "*b") & SYNTAX != 0
+    assert flags_of("- [x] a ~~b~~", "~~") & SYNTAX != 0
+}
+
+test "an address keeps its own brackets and leaves the period out" {
+    assert (link_at("[x](https://a.b/c_(d)) e", 1) ?? "") == "https://a.b/c_(d)"
+    assert (link_at("see https://a.b/c.", 8) ?? "") == "https://a.b/c"
+}
+
+test "a line full of marks is still quick to read" {
+    for sign in ["*", "=", "`", "[", "_", "~", "a*", "**a ", "==a "] {
+        let line: str = ""
+        while line.len() < 10000 { line.push(sign) }
+        assert !read(line, false).spans.is_empty()
+    }
+}

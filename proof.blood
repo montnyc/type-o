@@ -1,0 +1,53 @@
+/// Draws a whole note to a PNG with no window. "Export as image" uses it.
+namespace typeo.proof
+
+pub fn load_type() -> typeo.lay.Type needs { std.sys.Fs } fails { std.sys.IoError } {
+    let extra = "/System/Library/Fonts/Supplemental"
+    let menlo = "/System/Library/Fonts/Menlo.ttc"
+    // Slot order: regular, bold, italic, bold italic, code, bold code, wide, poster, sign.
+    let files: [(str, u64); 7] = [(menlo.clone(), 0), (menlo.clone(), 1), (menlo.clone(), 2), (menlo.clone(), 3), ("$extra/Arial Unicode.ttf", 0), ("$extra/Impact.ttf", 0), ("$extra/DIN Condensed Bold.ttf", 0)]
+    let faces: Vec<typeo.font.Face> = []
+    let found: Vec<u64> = []
+    for file in files {
+        let (path, index) = file
+        // The main face must load. Any other may be missing, and then the main one stands in.
+        if !faces.is_empty() && !std.sys.Fs.exists(path)? { found.push(0); continue }
+        match typeo.font.Face.parse(std.sys.Fs.read(path)?, index) {
+            .Some(f) => { faces.push(move f); found.push(faces.len() - 1) }
+            .None => { if faces.is_empty() { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }; found.push(0) }
+        }
+    }
+    let slots: Vec<u64> = [found[0], found[1], found[2], found[3], found[0], found[1], found[4], found[5], found[6]]
+    typeo.lay.Type { faces: move faces, slots: move slots }
+}
+
+/// Lays the page's strips over paper. `margin` is the blank border in points.
+pub fn paint(mut p: typeo.page.Press, t: typeo.lay.Type, page: typeo.lay.Page, b: typeo.edit.Buffer, look: typeo.page.Look, margin: f32) -> image.Image {
+    let k = look.scale
+    let width = page.shape.width
+    let w = ((width + margin * 2.0) * k).to_u64()
+    let h = ((page.height + margin * 2.0) * k).to_u64()
+    let paper = p.grain.paper(look.stock())
+    let px: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h { for x in 0..w { for c in 0..4u64 { px.push(paper[((y & 511) * 512 + (x & 511)) * 4 + c]) } } }
+    let strip: Vec<u8> = []
+    for spot in page.order {
+        let (i, r) = spot
+        let q: view typeo.lay.Para = page.paras[i]
+        let d = p.row(t, q, r, b, look, width, mut strip)
+        let top = ((margin + q.y + q.rows[r].y) * k).to_u64()
+        let left = ((margin - typeo.page.PAD) * k).to_u64()
+        for y in 0..d.h {
+            if top + y >= h { break }
+            for x in 0..d.w {
+                let from = (y * d.w + x) * 4
+                let a = strip[from + 3].to_u64()
+                if a > 0 && left + x < w {
+                    let to = ((top + y) * w + left + x) * 4
+                    for c in 0..3u64 { px[to + c] = ((strip[from + c].to_u64() * a + px[to + c].to_u64() * (255 - a) + 127) / 255).to_u8() }
+                }
+            }
+        }
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px }
+}

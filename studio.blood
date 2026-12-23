@@ -1,0 +1,191 @@
+/// Makes the images the window shows: inked rows, paper, torn labels and the drop. Made images
+/// are kept and used again until they have not been seen for a while.
+namespace typeo.studio
+
+struct Strip { key: u64, shown: typeo.desk.Shown, used: u64 }
+
+/// The window can hold 256 images. Pictures, labels, paper and the drop take fewer than 50 of them.
+const MOST: u64 = 180
+
+pub struct Studio {
+    press: typeo.page.Press
+    strips: Vec<Strip> = []
+    look: Option<typeo.page.Look> = .None
+    turn: u64 = 0
+    /// Goes up with every image made, so the loop knows there is something new to show.
+    made: u64 = 0
+    drop_size: f32 = 0.0
+    px: Vec<u8> = []
+    /// How strong each strength of ink must be sent, so it looks right once the window blends it.
+    curve: Vec<u8> = []
+    album: typeo.picture.Album
+    /// A picture on screen is still to be made, in the next frame.
+    behind: bool = false
+}
+
+pub fn Studio.new(move home: str) -> Studio { Studio { press: typeo.page.Press.new(), album: typeo.picture.Album.new(move home) } }
+
+pub fn Studio.look_of(a: typeo.app.App) -> typeo.page.Look { typeo.page.Look { dark: a.dark, bleed: a.bleed, scale: a.scale } }
+
+/// Gets every image the next frame needs. Call it after input and before drawing.
+pub fn Studio.prepare(mut s: Studio, mut d: typeo.desk.Desk, mut w: ui.Window) needs { ui.WindowHost, std.sys.Fs } {
+    s.turn += 1
+    let look = Studio.look_of(d.app)
+    if s.look != .Some(look) {
+        for t in s.strips { w.release_image(t.shown.id) }
+        s.strips.clear()
+        s.curve = curve_for(typeo.skin.of(look.dark))
+        let paper = s.press.grain.paper(look.stock())
+        d.paper = w.replace_image(d.paper, paper, 512, 512)
+        s.made += 1
+        s.drop_size = 0.0
+        s.look = .Some(look)
+    }
+    s.labels(mut d, look, mut w)
+    s.rows(mut d, look, mut w)
+    if d.app.gory { return }
+    if d.app.blot_size() is .Some(grown) {
+        if grown + 0.001 != s.drop_size {
+            let dims = s.press.blot(look, grown, mut s.px)
+            s.even()
+            d.drop = w.replace_image(d.drop, s.px, dims.w, dims.h)
+            s.made += 1
+            d.drop_side = dims.w.to_f32() / look.scale
+            s.drop_size = grown + 0.001
+        }
+    }
+}
+
+priv fn linear(v: f32) -> f32 { let c = v / 255.0; if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) } }
+
+/// The window blends light the way light adds up, which makes half-strength ink look thin on a
+/// light page and thick on a dark one. This undoes that, so the page matches the exported picture.
+priv fn curve_for(skin: typeo.skin.Skin) -> Vec<u8> {
+    let page = skin.page.g.to_f32()
+    let ink = skin.ink.g.to_f32()
+    let span = linear(ink) - linear(page)
+    let out: Vec<u8> = []
+    for i in 0..256u64 {
+        let a = i.to_f32() / 255.0
+        let want = (linear(page + (ink - page) * a) - linear(page)) / span
+        out.push((want * 255.0 + 0.5).to_u8())
+    }
+    out
+}
+
+priv fn Studio.even(mut s: Studio) {
+    let i: u64 = 3
+    while i < s.px.len() { s.px[i] = s.curve[s.px[i].to_u64()]; i += 4 }
+}
+
+priv fn Studio.labels(mut s: Studio, mut d: typeo.desk.Desk, look: typeo.page.Look, mut w: ui.Window) needs { ui.WindowHost } {
+    let want = typeo.desk.wanted(d.app)
+    let kept: Vec<typeo.desk.Piece> = []
+    for p in d.pieces { if p.dark == look.dark && p.scale == look.scale && (p.bleed == look.bleed || !(p.art is .Icon { .. } | .Box { .. } | .Track { .. })) && want.contains(p.art) { kept.push(p) } else { w.release_image(p.id) } }
+    let skin = typeo.skin.of(look.dark)
+    let k = look.scale
+    for art in want {
+        let have = false
+        for p in kept { if p.art == art { have = true } }
+        if have { continue }
+        let wide: f32 = 0.0
+        let tall: f32 = 0.0
+        match art {
+            .Poster => {
+                let dims = s.press.poster(d.app.type, "TYPE O", 34.0 * k, skin.red, look, mut s.px)
+                wide = dims.w.to_f32() / k
+                tall = dims.h.to_f32() / k
+            }
+            .Label { chars, tall: t, pen } => {
+                wide = if t == 24 { 30.0 } else { typeo.desk.label_w(chars) }
+                tall = t.to_f32()
+                s.press.label((wide * k).to_u64(), (tall * k).to_u64(), typeo.skin.pen(skin, pen), 1.3 * k, chars + pen * 5 + t, mut s.px)
+                wide = (wide * k).to_u64().to_f32() / k
+            }
+            .Icon { icon, hot, wet } => {
+                wide = 18.0 + typeo.icon.PAD * 2.0
+                tall = wide
+                let _ = typeo.icon.print(mut s.press, d.app.type, icon, 18.0 * k, typeo.icon.PAD * k, typeo.icon.color(skin, hot, wet), look, typeo.icon.stage(wet), mut s.px)
+            }
+            .Scrap { w: sw, h: sh, red } => {
+                wide = sw.to_f32()
+                tall = sh.to_f32()
+                s.press.scrap((wide * k).to_u64(), (tall * k).to_u64(), typeo.ink.Stock { base: skin.surface, tooth: skin.tooth, thirst: 1.0 }, if red { skin.red } else { skin.faint }, k, sw + sh, mut s.px)
+            }
+            .Box { on } => {
+                wide = typeo.desk.BOX_SIDE
+                tall = wide
+                s.press.box_mark(look, (wide * k).to_u64(), 13.0 * k, on, mut s.px)
+            }
+            .Track { at, which } => {
+                wide = typeo.desk.TRACK_W
+                tall = 24.0
+                s.press.track(look, (wide * k).to_u64(), (tall * k).to_u64(), 5.0 * k, (5.0 + at.to_f32()) * k, which, mut s.px)
+            }
+            .Bar => {
+                wide = 6.0
+                tall = typeo.app.NOTE_ROW
+                s.press.label((wide * k).to_u64(), (tall * k).to_u64(), skin.red, 0.8 * k, 5, mut s.px)
+            }
+        }
+        s.even()
+        s.made += 1
+        let id = w.upload_image(s.px, (wide * k + 0.01).to_u64(), (tall * k + 0.01).to_u64())
+        kept.push(typeo.desk.Piece { art, dark: look.dark, scale: k, bleed: look.bleed, id, w: wide, h: tall })
+    }
+    d.pieces = move kept
+}
+
+priv fn Studio.rows(mut s: Studio, mut d: typeo.desk.Desk, look: typeo.page.Look, mut w: ui.Window) needs { ui.WindowHost, std.sys.Fs } {
+    d.shown.clear()
+    d.prints.clear()
+    d.first = 0
+    s.behind = false
+    let printed = false
+    if d.app.name is .None { return }
+    let top = d.app.scroll - typeo.app.TOP_PAD - 60.0
+    let bottom = top + d.app.page_h() + 160.0
+    let width = d.app.page.shape.width
+    let from = d.app.page.row_at(top)
+    if from < d.app.page.order.len() { d.first = from }
+    for i in from..d.app.page.order.len() {
+        let (qi, r) = d.app.page.order[i]
+        // Pictures stand above the first row of their line.
+        let y = d.app.page.paras[qi].y + (if r == 0 { 0.0 } else { d.app.page.paras[qi].rows[r].y })
+        if y > bottom { break }
+        if r == 0 {
+            for j in 0..d.app.page.paras[qi].pics.len() {
+                let p: view typeo.lay.Pic = d.app.page.paras[qi].pics[j]
+                if y + p.y > bottom || y + p.y + p.h < top { continue }
+                let (pw, ph) = ((p.w * look.scale).to_u64(), (p.h * look.scale).to_u64())
+                let found = s.album.find(p.url, pw, ph, look.dark, s.turn)
+                // Reading a large photo takes a few frames' time, so no two are read in one.
+                if found is .None { if printed { s.behind = true; continue }; printed = true; s.made += 1; found = .Some(s.album.make(mut s.press, d.app.shelf.dir, p.url, pw, ph, look, s.turn, mut w)) }
+                d.prints.push(typeo.desk.Printed { url: p.url.clone(), w: pw, h: ph, id: found ?? ui.ImageId.none() })
+            }
+        }
+        if d.app.page.paras[qi].rows[r].glyphs.is_empty() && !(d.app.page.paras[qi].kind is .Quote | .Rule | .Bullet | .Task { .. }) {
+            d.shown.push(typeo.desk.Shown { id: ui.ImageId.none(), w: 0.0, h: 0.0 })
+            continue
+        }
+        let key = typeo.page.row_key(d.app.page.paras[qi], r, d.app.buf, look, width)
+        let hit = false
+        for t in 0..s.strips.len() {
+            if s.strips[t].key == key { s.strips[t].used = s.turn; d.shown.push(s.strips[t].shown); hit = true; break }
+        }
+        if hit { continue }
+        let dims = s.press.row(d.app.type, d.app.page.paras[qi], r, d.app.buf, look, width, mut s.px)
+        s.even()
+        s.made += 1
+        // The oldest image is written over once there are enough of them.
+        let id = ui.ImageId.none()
+        if s.strips.len() >= MOST {
+            let old: u64 = 0
+            for t in 0..s.strips.len() { if s.strips[t].used < s.strips[old].used { old = t } }
+            if s.strips[old].used < s.turn { id = s.strips[old].shown.id; let _ = (try s.strips.remove(old)).ok() }
+        }
+        let shown = typeo.desk.Shown { id: w.replace_image(id, s.px, dims.w, dims.h), w: dims.w.to_f32() / look.scale, h: dims.h.to_f32() / look.scale }
+        s.strips.push(Strip { key, shown, used: s.turn })
+        d.shown.push(shown)
+    }
+}

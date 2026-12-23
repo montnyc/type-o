@@ -1,0 +1,99 @@
+namespace typeo.gore
+
+priv const KINDS: [Kind; 3] = [.Tick, .Mark, .Blot]
+
+priv fn sample(kind: Kind, seed: f32) -> Event {
+    let power: f32 = if kind is .Mark { 120.0 } else { 1.0 }
+    Event { kind, x: 300.0, y: 300.0, born_ns: 5_000_000_000, power, seed }
+}
+
+priv fn u(b: Vec<u8>, at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24) }
+priv fn f(b: Vec<u8>, at: u64) -> f32 { std.f32.from_bits(u(b, at)) }
+
+/// The packed bytes, read back as the values the reference renderer takes.
+priv fn values(b: Vec<u8>) -> Vec<shader.V> {
+    [shader.vint(shader.K_U, 1, u(b, 0), 0, 0, 0), shader.vint(shader.K_U, 1, u(b, 4), 0, 0, 0), shader.vf1(f(b, 8)), shader.vf1(f(b, 12)), shader.vf(2, f(b, 16), f(b, 20), 0.0, 0.0), shader.vf(2, f(b, 24), f(b, 28), 0.0, 0.0), shader.vf1(f(b, 32)), shader.vf1(f(b, 36))]
+}
+
+/// Draws event `e` at share `u` of its life, `dpr` pixels to a point.
+priv fn drawn(sh: shader.Shader, e: Event, win_w: f32, win_h: f32, u: f64, dark: bool, dpr: f32, mut out: Vec<u8>) -> (u64, u64) fails { shader.Error } {
+    let at = area(e, win_w, win_h)
+    let b = params(e, at, e.born_ns + (life_ns(e.kind).to_f64() * u).to_u64(), dark)
+    let w = (at.w * dpr).to_u64()
+    let h = (at.h * dpr).to_u64()
+    out.clear()
+    sh.render_frame(values(b), shader.frame_values(w, h, 0.0, dpr, 0.5, 0.5, 0.0), mut out)?
+    (w, h)
+}
+
+priv fn inked(px: Vec<u8>) -> u64 {
+    let n: u64 = 0
+    for i in 0..(px.len() / 4) { if px[i * 4 + 3] > 0 { n += 1 } }
+    n
+}
+
+test "the binary carries the shader file as it is on disk" {
+    provide { std.sys.Host } {
+        assert source() == std.sys.Fs.read_text("shaders/blood.wgsl")?
+    }
+}
+
+test "the shader passes Blood's check and turns into Metal" {
+    let sh = shader.load_source("blood", source())?
+    assert sh.runs is .Anywhere
+    assert sh.msl()?.contains("fragment float4 shader_fs_pm(")
+}
+
+test "params are packed the way the shader reads them" {
+    let sh = shader.load_source("blood", source())?
+    for kind in KINDS {
+        let e = sample(kind, 3.0)
+        let b = params(e, area(e, 1240.0, 820.0), 5_250_000_000, true)
+        let vals = values(b)
+        let want = shader.pack_params(sh.schema, vals.view_of())
+        assert want.len() == b.len()
+        for i in 0..b.len() { assert b[i] == want[i] }
+        assert f(b, 8) == 0.25
+    }
+}
+
+test "a clock that runs behind gives age zero" {
+    let e = sample(.Tick, 1.0)
+    assert f(params(e, area(e, 1240.0, 820.0), 1, false), 8) == 0.0
+}
+
+test "every moment starts and ends with nothing drawn" {
+    let sh = shader.load_source("blood", source())?
+    let px: Vec<u8> = []
+    for kind in KINDS { for seed in [1.0f32, 42.0] { for dark in [true, false] {
+        let e = sample(kind, seed)
+        let dpr: f32 = 0.25
+        drawn(sh, e, 1240.0, 820.0, 1.0, dark, dpr, mut px)?
+        assert inked(px) == 0
+        // The last frame before the end must leave almost nothing to jump away.
+        let (w, h) = drawn(sh, e, 1240.0, 820.0, 1.0 - 8.0e6 / life_ns(kind).to_f64(), dark, dpr, mut px)?
+        assert inked(px) * 200 <= w * h
+        // A held blot starts at no size at all, not at no age.
+        if kind is .Blot { e.power = 0.0 }
+        drawn(sh, e, 1240.0, 820.0, 0.0, dark, dpr, mut px)?
+        assert inked(px) == 0
+    } } }
+}
+
+priv fn stays_inside(kind: Kind) fails { shader.Error } {
+    let sh = shader.load_source("blood", source())?
+    let px: Vec<u8> = []
+    for seed in [7.0f32, 61.0] {
+        let shares: [f64; 5] = if kind is .Blot { [0.5, 0.967, 0.975, 0.985, 0.99] } else { [0.1, 0.25, 0.4, 0.6, 0.75] }
+        for u in shares {
+            let (w, h) = drawn(sh, sample(kind, seed), 1240.0, 300.0, u, false, 0.25, mut px)?
+            assert inked(px) > 0
+            for x in 0..w { assert px[x * 4 + 3] == 0 && px[((h - 1) * w + x) * 4 + 3] == 0 }
+            for y in 0..h { assert px[y * w * 4 + 3] == 0 && px[(y * w + w - 1) * 4 + 3] == 0 }
+        }
+    }
+}
+
+test "a tick never touches the edge of its box" { stays_inside(.Tick)? }
+test "a mark never touches the edge of its box" { stays_inside(.Mark)? }
+test "a blot never touches the edge of its box" { stays_inside(.Blot)? }

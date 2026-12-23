@@ -1,0 +1,14 @@
+/// Checks on what the page does with raw input.
+namespace typeo.desk
+
+priv fn pressed(key: ui.KeyIn, mods: ui.Mods) -> str {
+    let e = ui.InputEvent { kind: .Key { key, repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 1.0, 1.0), mods, time_ns: 0 }
+    if hear(move e, false) is .Send(.Page { at: .Text { text } }) { return text.clone() }
+    ""
+}
+
+test "the space bar types a space, with or without shift, and leaves shortcuts alone" {
+    assert pressed(.Space, ui.Mods {}) == " "
+    assert pressed(.Space, ui.Mods { shift: true }) == " "
+    assert pressed(.Space, ui.Mods { cmd: true }) == "" && pressed(.Space, ui.Mods { ctrl: true }) == ""
+}

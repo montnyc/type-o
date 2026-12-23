@@ -1,0 +1,46 @@
+/// The two looks, light and dark. Both use one blood red, the way blood-lang.org does.
+namespace typeo.skin
+
+@derive(Copy)
+pub struct Skin {
+    page: typeo.ink.Rgb
+    /// Side columns, code blocks and fields.
+    surface: typeo.ink.Rgb
+    line: typeo.ink.Rgb
+    ink: typeo.ink.Rgb
+    soft: typeo.ink.Rgb
+    faint: typeo.ink.Rgb
+    /// For big type, lines and marks. Too dark for small words on black.
+    red: typeo.ink.Rgb
+    /// For small red words and torn labels. It has 4.5 to 1 contrast on every surface.
+    red_text: typeo.ink.Rgb
+    straw: typeo.ink.Rgb
+    /// Behind found words. Every text color stays readable on it.
+    found: typeo.ink.Rgb
+    bone: typeo.ink.Rgb
+    /// Text on a red, straw or bone label.
+    on_label: typeo.ink.Rgb
+    tooth: f32
+}
+
+priv fn rgb(hex: u32) -> typeo.ink.Rgb { typeo.ink.Rgb { r: ((hex >> 16) & 255).to_u8(), g: ((hex >> 8) & 255).to_u8(), b: (hex & 255).to_u8() } }
+
+pub fn of(dark: bool) -> Skin {
+    if dark {
+        Skin { page: rgb(0x0A0A0A), surface: rgb(0x131211), line: rgb(0x343230), ink: rgb(0xF2F2F2), soft: rgb(0xA2A2A2), faint: rgb(0x8A8A8A), red: rgb(0xDC1F3A), red_text: rgb(0xEE4058), straw: rgb(0xD6C58A), found: rgb(0x2A2618), bone: rgb(0xD8D4CC), on_label: rgb(0x0A0A0A), tooth: 0.5 }
+    } else {
+        Skin { page: rgb(0xF5F2EC), surface: rgb(0xEAE6DD), line: rgb(0xCFC9BD), ink: rgb(0x14110F), soft: rgb(0x57524C), faint: rgb(0x655F58), red: rgb(0xC4142F), red_text: rgb(0xB8112A), straw: rgb(0xE2C65A), found: rgb(0xF2E8C4), bone: rgb(0xCFC8BA), on_label: rgb(0x14110F), tooth: 0.3 }
+    }
+}
+
+/// The three highlighter colors. The rest come from other Markdown apps, shown in the nearest of the three.
+pub fn pen(s: Skin, i: u64) -> typeo.ink.Rgb { match i { 1 | 4 => s.straw, 2 | 5 | 6 => s.bone, _ => label(s) } }
+
+/// The red of torn labels. Dark words sit on it in the dark look and light words in the light one.
+pub fn label(s: Skin) -> typeo.ink.Rgb { typeo.ink.Rgb { r: ((s.red.r.to_u32() + s.red_text.r.to_u32()) / 2).to_u8(), g: ((s.red.g.to_u32() + s.red_text.g.to_u32()) / 2).to_u8(), b: ((s.red.b.to_u32() + s.red_text.b.to_u32()) / 2).to_u8() } }
+
+/// The color text takes on a label. Red in the light look needs light text to stay readable.
+pub fn on_pen(s: Skin, i: u64, dark: bool) -> typeo.ink.Rgb { if !dark && !(i == 1 || i == 2 || i >= 4) { s.page } else { s.on_label } }
+
+pub fn color(c: typeo.ink.Rgb) -> ui.Color { ui.Color.srgb(c.r, c.g, c.b, 1.0) }
+pub fn tint(c: typeo.ink.Rgb, a: f32) -> ui.Color { ui.Color.srgb(c.r, c.g, c.b, a) }

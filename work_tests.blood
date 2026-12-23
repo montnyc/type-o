@@ -1,0 +1,337 @@
+namespace typeo.work_tests
+
+priv fn app(dir: str) -> typeo.app.App needs { std.sys.Fs } fails { std.sys.IoError } {
+    let a = typeo.app.App.new(typeo.proof.load_type()?, dir.clone(), typeo.shelf.Prefs.parse(""))
+    a.wall_ns = 1
+    a.clock(1_000, 1)
+    a
+}
+
+/// A new, empty folder for one test.
+priv fn folder(name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/typeo-test-$name-${std.sys.Clock.now()}"
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, typeo.shelf.bytes_of(text))? }
+
+test "the first run makes a welcome note, but deleting it does not bring it back" {
+    provide { std.sys.Host } {
+        let a = app(folder("first")?)?
+        typeo.work.begin(mut a)?
+        assert a.name == .Some("Type O")
+        typeo.work.trash(mut a, true)?
+        typeo.work.empty(mut a)?
+        assert a.shelf.notes.is_empty()
+        typeo.work.begin(mut a)?
+        assert a.name is .None
+    }
+}
+
+test "a new note takes its name from its title, and an empty one leaves no file" {
+    provide { std.sys.Host } {
+        let dir = folder("new")?
+        let a = app(dir)?
+        typeo.work.begin(mut a)?
+        typeo.work.new(mut a)?
+        a.update(.Page { at: .Text { text: "Night shift" } })
+        assert a.dirty()
+        typeo.work.open(mut a, "Type O", false, .None)?
+        assert typeo.shelf.text_of("$dir/Night shift.md")? == "# Night shift"
+        assert !std.sys.Fs.exists("$dir/Untitled.md")?
+        typeo.work.new(mut a)?
+        typeo.work.open(mut a, "Type O", false, .None)?
+        assert !std.sys.Fs.exists("$dir/Untitled.md")?
+        assert a.shelf.count(.All) == 2
+    }
+}
+
+test "when another app changes the open note, unsaved words are kept beside the other version" {
+    provide { std.sys.Host } {
+        let dir = folder("clash")?
+        let a = app(dir)?
+        typeo.work.begin(mut a)?
+        a.update(.Page { at: .Text { text: "mine " } })
+        put("$dir/Type O.md", "theirs")?
+        typeo.work.save(mut a)?
+        assert typeo.shelf.text_of("$dir/Type O.md")? == "theirs"
+        assert typeo.shelf.text_of("$dir/Type O mine.md")?.starts_with("# mine Type O")
+        assert a.name == .Some("Type O mine")
+        assert !a.dirty()
+    }
+}
+
+test "a change made elsewhere shows up, and so does a new file" {
+    provide { std.sys.Host } {
+        let dir = folder("watch")?
+        let a = app(dir)?
+        typeo.work.begin(mut a)?
+        put("$dir/Type O.md", "# Changed\r\nline")?
+        put("$dir/Second.md", "# Second #here")?
+        typeo.work.check(mut a)?
+        assert a.buf.text == "# Changed\nline"
+        assert a.shelf.count(.All) == 2
+        assert a.tags.len() == 1
+    }
+}
+
+test "ticking a to-do in a note that is not open changes only that line" {
+    provide { std.sys.Host } {
+        let dir = folder("tick")?
+        put("$dir/List.md", "# List\n- [ ] one\n- [ ] two")?
+        let a = app(dir)?
+        typeo.work.begin(mut a)?
+        typeo.work.new(mut a)?
+        typeo.work.tick(mut a, "List", 18, "two")?
+        assert typeo.shelf.text_of("$dir/List.md")? == "# List\n- [ ] one\n- [x] two"
+    }
+}
+
+test "highlights become marks in HTML, except in code" {
+    let h = typeo.work.html("a ==red== and ==🟡gold== `x == y == z`\n\n```\n==no==\n```")
+    assert h.contains("<mark>red</mark>")
+    assert h.contains("<mark class=\"plasma\">gold</mark>")
+    assert h.contains("x == y == z")
+    assert h.contains("==no==")
+}
+
+test "undo brings a trashed note back, and undoes a ticked to-do after the note has changed" {
+    provide { std.sys.Host } {
+        let dir = folder("undo")?
+        put("$dir/List.md", "# List\n- [ ] one\n- [ ] two")?
+        let a = app(dir)?
+        typeo.work.begin(mut a)?
+        typeo.work.open(mut a, "List", false, .None)?
+        typeo.work.trash(mut a, true)?
+        assert a.offer is .PutBack
+        typeo.work.put_back(mut a, a.offer_name.clone())?
+        assert a.name == .Some("List") && !a.trashed
+
+        typeo.work.tick(mut a, "List", 18, "two")?
+        // Words typed above push the to-do down the file before the tick is taken back.
+        a.buf.place(6, false)
+        a.buf.type_text(" of things")
+        typeo.work.tick(mut a, "List", 18, "two")?
+        assert a.buf.text == "# List of things\n- [ ] one\n- [ ] two"
+    }
+}
+
+test "a locked file is never written over, and the words go beside it" {
+    provide { std.sys.Host } {
+        let dir = folder("locked")?
+        put("$dir/Rules.md", "# Rules")?
+        let fd = std.sys.Fs.open("$dir/Rules.md", .Read)?
+        let done = (try std.sys.set_file_mode(fd, 292)).ok()
+        std.sys.Fs.close(move fd)?
+        assert done is .Some(_)
+        let a = app(dir)?
+        typeo.work.begin(mut a)?
+        a.update(.Page { at: .Text { text: "mine " } })
+        typeo.work.save(mut a)?
+        assert typeo.shelf.text_of("$dir/Rules.md")? == "# Rules"
+        assert typeo.shelf.text_of("$dir/Rules mine.md")?.contains("mine")
+        assert a.name == .Some("Rules mine") && !a.dirty()
+    }
+}
+
+test "a note that is a link changes the file it points to" {
+    provide { std.sys.Host } {
+        let dir = folder("link")?
+        let real = folder("real")?
+        put("$real/There.md", "# There")?
+        std.sys.Fs.symlink("$real/There.md", "$dir/Here.md")?
+        let a = app(dir)?
+        typeo.work.begin(mut a)?
+        a.buf.place(a.buf.text.len(), false)
+        a.update(.Page { at: .Text { text: "!" } })
+        typeo.work.save(mut a)?
+        assert typeo.shelf.text_of("$real/There.md")? == "# There!"
+        assert std.sys.Fs.lstat("$dir/Here.md")?.kind is .Symlink
+    }
+}
+
+test "a file that turns into something other than text is not written over" {
+    provide { std.sys.Host } {
+        let dir = folder("bytes")?
+        put("$dir/N.md", "# N")?
+        let a = app(dir)?
+        typeo.work.begin(mut a)?
+        a.update(.Page { at: .Text { text: "mine " } })
+        std.sys.Fs.write("$dir/N.md", [255u8, 254, 0, 1])?
+        typeo.work.check(mut a)?
+        assert a.buf.text.contains("mine")
+        typeo.work.save(mut a)?
+        assert std.sys.Fs.read("$dir/N.md")?.len() == 4
+        assert typeo.shelf.text_of("$dir/N mine.md")?.contains("mine")
+        // With no unsaved words the page moves on to a note it can read.
+        std.sys.Fs.write("$dir/N mine.md", [255u8, 254, 0, 1])?
+        typeo.work.check(mut a)?
+        assert a.name is .None && !a.toast.is_empty()
+    }
+}
+
+test "a check that arrives after new words does not wipe them" {
+    provide { std.sys.Host } {
+        let dir = folder("race")?
+        put("$dir/N.md", "# N")?
+        let a = app(dir)?
+        typeo.work.begin(mut a)?
+        put("$dir/N.md", "# Theirs")?
+        a.update(.Page { at: .Text { text: "mine " } })
+        typeo.work.check(mut a)?
+        typeo.work.save(mut a)?
+        assert typeo.shelf.text_of("$dir/N.md")? == "# Theirs"
+        assert typeo.shelf.text_of("$dir/N mine.md")?.contains("mine")
+    }
+}
+
+test "a folder that cannot be used leaves the old one open" {
+    provide { std.sys.Host } {
+        let dir = folder("keep")?
+        let a = app(dir)?
+        typeo.work.begin(mut a)?
+        assert (try { typeo.work.move_to(mut a, "/dev/null/notes")? }).err() is .Some(_)
+        assert a.shelf.dir == dir && a.shelf.notes.len() == 1
+        assert a.prefs.get("folder") is .None
+        let other = folder("other")?
+        put("$other/Else.md", "# Else")?
+        typeo.work.move_to(mut a, other.clone())?
+        assert a.name == .Some("Else") && a.list.len() == 1
+        assert a.prefs.get("folder") == .Some(other.clone())
+    }
+}
+
+test "a new note in a tag that is never written in leaves no file" {
+    provide { std.sys.Host } {
+        let dir = folder("tagged")?
+        put("$dir/A.md", "# A\n#work")?
+        let a = app(dir)?
+        typeo.work.begin(mut a)?
+        a.update(.Choose { pick: .Tag { name: "work" } })
+        typeo.work.new(mut a)?
+        assert a.buf.text.contains("#work")
+        typeo.work.open(mut a, "A", false, .None)?
+        assert !std.sys.Fs.exists("$dir/Untitled.md")? && a.shelf.count(.All) == 1
+        typeo.work.new(mut a)?
+        a.update(.Page { at: .Text { text: "Plan" } })
+        typeo.work.open(mut a, "A", false, .None)?
+        assert typeo.shelf.text_of("$dir/Plan.md")? == "# Plan\n\n#work\n"
+    }
+}
+
+test "import takes what it can and says what it could not" {
+    provide { std.sys.Host } {
+        let dir = folder("import")?
+        let from = folder("from")?
+        put("$from/a.txt", "First line\r\nmore")?
+        std.sys.Fs.write("$from/b.md", [255u8, 254, 0, 1])?
+        put("$from/c.md", "# Third")?
+        let a = app(dir)?
+        typeo.work.begin(mut a)?
+        typeo.work.import(mut a, ["$from/a.txt", "$from/b.md", "$from/c.md"])?
+        assert typeo.shelf.text_of("$dir/First line.md")? == "First line\r\nmore"
+        assert a.name == .Some("Third") && a.shelf.count(.All) == 3
+        assert a.toast == "Imported 2 files. 1 file is not readable text."
+    }
+}
+
+test "a trash file already gone does not stop the trash from emptying" {
+    provide { std.sys.Host } {
+        let dir = folder("bin")?
+        for n in ["A", "B", "C"] { put("$dir/$n.md", "# $n")? }
+        let a = app(dir)?
+        typeo.work.begin(mut a)?
+        typeo.work.trash(mut a, true)?
+        typeo.work.trash(mut a, true)?
+        std.sys.Fs.remove("$dir/.trash/${std.sys.Fs.list("$dir/.trash")?[0].name}")?
+        typeo.work.empty(mut a)?
+        assert a.shelf.count(.Trash) == 0 && a.shelf.count(.All) == 1
+        assert std.sys.Fs.list("$dir/.trash")?.is_empty()
+    }
+}
+
+test "a duplicate is a second file, and changing it leaves the first alone" {
+    provide { std.sys.Host } {
+        let dir = folder("twice")?
+        put("$dir/A.md", "# A\nwords")?
+        let a = app(dir)?
+        typeo.work.begin(mut a)?
+        typeo.work.duplicate(mut a)?
+        assert a.name == .Some("A 2")
+        a.update(.Page { at: .Text { text: "x" } })
+        typeo.work.save(mut a)?
+        assert typeo.shelf.text_of("$dir/A.md")? == "# A\nwords"
+        assert typeo.shelf.text_of("$dir/A 2.md")? != "# A\nwords"
+    }
+}
+
+test "HTML export keeps every kind of line" {
+    let h = typeo.work.web_page("a < b & c", "# T\n\n- [x] done\n- [ ] todo\n\n1. one\n\n> q\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n==see [x](https://a.b/?q==c)== ~~no~~ é 🩸", true)
+    assert h.contains("<title>a &lt; b &amp; c</title>")
+    for want in ["<h1", "checkbox", "<ol", "<blockquote", "<td", "<mark>see <a href=\"https://a.b/?q==c\">x</a></mark>", "<del>no</del>", "é 🩸"] { assert h.contains(want) }
+}
+
+test "extra ink follows a note through closing, renaming, the trash and a copy, and goes when it is deleted" {
+    provide { std.sys.Host } {
+        let dir = folder("ink")?
+        let a = app(dir)?
+        a.ink_dir = "$dir-ink"
+        typeo.work.begin(mut a)?
+        typeo.work.new(mut a)?
+        a.update(.Page { at: .Text { text: "Loud" } })
+        a.buf.press_hard(2, 6, 5)
+        let ink = a.buf.heavy.clone()
+        // Closing it gives the file its name.
+        typeo.work.open(mut a, "Type O", false, .None)?
+        assert a.buf.heavy.is_empty()
+        typeo.work.open(mut a, "Loud", false, .None)?
+        assert a.buf.heavy == ink
+        typeo.work.duplicate(mut a)?
+        assert a.name != .Some("Loud") && a.buf.heavy == ink
+        typeo.work.open(mut a, "Loud", false, .None)?
+        typeo.work.trash(mut a, true)?
+        typeo.work.put_back(mut a, "Loud")?
+        assert a.name == .Some("Loud") && a.buf.heavy == ink
+        // Another app adds a line above. The ink moves down with its words.
+        a.clock(1_000, 1)
+        put("$dir/Loud.md", "new\n# Loud")?
+        a.disk_ns = 0
+        typeo.work.check(mut a)?
+        assert a.buf.heavy.len() == 1 && a.buf.heavy[0].from == 6
+        assert std.sys.Fs.list("$dir-ink")?.len() == 2
+        typeo.work.trash(mut a, true)?
+        typeo.work.empty(mut a)?
+        assert std.sys.Fs.list("$dir-ink")?.len() == 1
+    }
+}
+
+test "an added picture is copied beside the notes once, and goes on a line of its own" {
+    provide { std.sys.Host } {
+        let dir = folder("pics")?
+        let a = app(dir)?
+        typeo.work.begin(mut a)?
+        typeo.work.new(mut a)?
+        a.update(.Page { at: .Text { text: "Fridge" } })
+        let px: Vec<u8> = []
+        for _ in 0..800u64 { px.push(200) }
+        let png = image.png_encode(image.Image { w: 20, h: 10, pixels: move px })?
+        let out = folder("outside")?
+        std.sys.Fs.write("$out/my shot (1).png", png)?
+        put("$out/fake.png", "words")?
+        typeo.work.add_files(mut a, ["$out/my shot (1).png", "$out/fake.png"])?
+        assert a.buf.text == "# Fridge\n![](pictures/my%20shot%20%281%29.png)\n" && !a.toast.is_empty()
+        assert a.buf.caret == a.buf.text.len()
+        typeo.work.add_files(mut a, ["$out/my shot (1).png"])?
+        typeo.work.add_png(mut a, png.clone())?
+        assert std.sys.Fs.list("$dir/pictures")?.len() == 2
+        a.buf.undo_last()
+        a.buf.undo_last()
+        a.buf.undo_last()
+        assert a.buf.text == "# Fridge"
+        // The pictures folder is not taken for a note, and a page for the web carries its pictures.
+        assert a.shelf.load()? == 0
+        let page = typeo.picture.embed(typeo.work.web_page("x", "![a](pictures/picture.png) ![b](https://a.b/c.png) ![c](gone.png)", true), dir, "/none")
+        assert page.contains("src=\"data:image/png;base64,") && page.contains("https://a.b/c.png") && page.contains("gone.png")
+    }
+}

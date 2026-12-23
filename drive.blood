@@ -1,0 +1,91 @@
+/// Plays input into the window from a file, for automated tests.
+/// It does nothing unless TYPEO_SCRIPT names a file. One command per line:
+///   wait MS | click X Y | down X Y | move X Y | up X Y | wheel DY | key CODE MODS | text WORDS
+///   shot PATH | icon PATH | frames | quit
+namespace typeo.drive
+
+pub struct Script {
+    quiet: bool = false
+    /// The size the window opens at. TYPEO_SIZE sets it, as in `800x600`.
+    size: Option<(u64, u64)> = .None
+    lines: Vec<str> = []
+    at: u64 = 0
+    until_ns: u64 = 0
+    pace_ns: u64 = 0
+    /// Letters of a `text` line still to type.
+    typing: Vec<u32> = []
+    now_ns: u64 = 0
+    frames: u64 = 0
+    since_ns: u64 = 0
+}
+
+pub fn Script.load() -> Script needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(path) = std.sys.Env.var("TYPEO_SCRIPT") else { return Script {} }
+    let lines: Vec<str> = []
+    for line in typeo.shelf.text_of(path)?.split("\n") { if !line.trim().is_empty() { lines.push(line.clone()) } }
+    let size: Option<(u64, u64)> = .None
+    if std.sys.Env.var("TYPEO_SIZE") is .Some(text) {
+        let two: Vec<u64> = []
+        for p in text.split("x") { two.push(std.num.parse_u64(p) ?? 0) }
+        if two.len() == 2 { size = .Some((two[0], two[1])) }
+    }
+    Script { size, quiet: std.sys.Env.var("TYPEO_SHOW") is .None, lines: move lines }
+}
+
+/// How long the window may sleep before the next command is due.
+pub fn Script.rest_ms(s: Script) -> u64 {
+    if s.lines.is_empty() || (s.typing.is_empty() && s.at >= s.lines.len()) { return ui.app.DEFAULT_IDLE_WAIT_MS }
+    if s.until_ns > s.now_ns { (s.until_ns - s.now_ns + 999_999) / 1_000_000 } else { 0 }
+}
+
+priv fn num(s: str) -> i32 {
+    let minus = s.starts_with("-")
+    let n = (std.num.parse_u64(if minus { s[1..s.len()].clone() } else { s.clone() }) ?? 0).to_i32()
+    if minus { 0 - n } else { n }
+}
+
+/// `text` skips the window and goes straight to the page. Everything else is real window input.
+/// Runs commands until one has to wait. Call it once a frame.
+pub fn Script.step(mut s: Script, mut a: typeo.app.App, w: ui.Window) needs { ui.WindowHost, std.sys.Stdio, std.sys.Fs } {
+    if s.lines.is_empty() { return }
+    s.frames += 1
+    s.now_ns = a.now_ns
+    if !s.typing.is_empty() && a.now_ns >= s.until_ns {
+        let ch = (try s.typing.remove(0)).ok() ?? 32
+        // Typed text reaches a real window through the system's input method, which cannot be posted.
+        let text: str = ""
+        text.push_char(std.text.Char(ch))
+        // The space bar is a key, not text, so it goes the whole way through the window.
+        if ch == 32 { let _ = w.post_event(ui.engine.EV_KEY, 0, 32, 0) } else { a.update(.Page { at: .Text { text: move text } }) }
+        s.until_ns = a.now_ns + (if s.pace_ns > 0 { s.pace_ns } else { 8_000_000 })
+        return
+    }
+    if !s.typing.is_empty() || a.now_ns < s.until_ns || s.at >= s.lines.len() { return }
+    let line = s.lines[s.at].clone()
+    s.at += 1
+    let parts: Vec<str> = []
+    for p in line.split(" ") { parts.push(p.clone()) }
+    let x = if parts.len() > 1 { num(parts[1]) } else { 0 }
+    let y = if parts.len() > 2 { num(parts[2]) } else { 0 }
+    match parts[0] {
+        // How long to wait between typed letters, in milliseconds.
+        "pace" => s.pace_ns = x.to_u64() * 1_000_000
+        "wait" => s.until_ns = a.now_ns + x.to_u64() * 1_000_000
+        "click" => {
+            let _ = w.post_event(ui.engine.EV_MOVE, 0, x * 16, y * 16)
+            let _ = w.post_event(ui.engine.EV_DOWN, 0, x * 16, y * 16)
+            let _ = w.post_event(ui.engine.EV_UP, 0, x * 16, y * 16)
+        }
+        "move" => { let _ = w.post_event(ui.engine.EV_MOVE, 0, x * 16, y * 16) }
+        "down" => { let _ = w.post_event(ui.engine.EV_DOWN, 0, x * 16, y * 16) }
+        "up" => { let _ = w.post_event(ui.engine.EV_UP, 0, x * 16, y * 16) }
+        "wheel" => { let _ = w.post_event(ui.engine.EV_SCROLL, 0, 0, x * 16) }
+        "key" => { let _ = w.post_event(ui.engine.EV_KEY, y.to_u32(), x, 0) }
+        "text" => for ch in line[5..line.len()].chars() { let c: u32 = ch; s.typing.push(c) }
+        "shot" => { if !w.screenshot(line[5..line.len()].clone()) { std.sys.Stdio.eprintln("no shot: $line") } }
+        "icon" => { let _ = (try { typeo.make_icon.draw(line[5..line.len()].clone())? }).ok() }
+        "frames" => { std.sys.Stdio.eprintln("${s.frames} frames in ${(a.now_ns - s.since_ns) / 1_000_000} ms"); s.frames = 0; s.since_ns = a.now_ns }
+        "quit" => { let _ = w.post_event(ui.engine.EV_QUIT, 0, 0, 0) }
+        _ => std.sys.Stdio.eprintln("unknown: $line")
+    }
+}

@@ -1,0 +1,60 @@
+/// Draws the app's icon with the app's own ink. The test driver runs it: `icon PATH`.
+namespace typeo.make_icon
+
+pub fn draw(path: str) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let side: u64 = 1024
+    let t = typeo.proof.load_type()?
+    let p = typeo.page.Press.new()
+    let look = typeo.page.Look { dark: true, bleed: 0.5, scale: 2.0 }
+    let skin = typeo.skin.of(true)
+    let flow = look.flow()
+
+    // The drop.
+    let ink: Vec<u8> = []
+    p.sheet.reset(side, side)
+    let drop = typeo.page.drop_shape(440.0, 620.0)
+    p.sheet.stamp(drop, 292, 186, 1.0)
+    p.sheet.wet(0, side.to_i64(), 9.0)
+    flow.inks[0] = skin.red
+    p.sheet.soak(p.grain, flow, 40, 300, mut ink)
+
+    // The O, in the color of the page.
+    let o: Vec<u8> = []
+    p.sheet.reset(side, side)
+    let f = t.face(typeo.lay.POSTER)
+    let shot = f.rasterize(f.glyph('O'), 330.0, 0.0)
+    p.sheet.stamp(shot, (512.0 - shot.w.to_f32() * 0.5).to_i64(), 716 + shot.top, 1.0)
+    p.sheet.wet(0, side.to_i64(), 5.0)
+    flow.inks[0] = skin.page
+    p.sheet.soak(p.grain, flow, 90, 10, mut o)
+
+    let paper = p.grain.paper(look.stock())
+    let px: Vec<u8> = Vec.with_capacity(side * side * 4)
+    for y in 0..side {
+        for x in 0..side {
+            let at = (y * side + x) * 4
+            let from = ((y & 511) * 512 + (x & 511)) * 4
+            let a = ink[at + 3].to_f32() / 255.0
+            let b = o[at + 3].to_f32() / 255.0
+            for c in 0..3u64 {
+                let base = paper[from + c].to_f32() + 6.0
+                let mid = base + (ink[at + c].to_f32() - base) * a
+                px.push((mid + (o[at + c].to_f32() - mid) * b).to_u8())
+            }
+            px.push((corner(x.to_f32() + 0.5, y.to_f32() + 0.5) * 255.0).to_u8())
+        }
+    }
+    std.sys.Fs.write(path, image.png_encode(image.Image { w: 1024, h: 1024, pixels: move px })?)?
+}
+
+/// How much of a pixel the rounded square covers. Its size and corners follow the other Mac icons.
+fn corner(x: f32, y: f32) -> f32 {
+    let half: f32 = 412.0
+    let r: f32 = 186.0
+    let dx = (x - 512.0).abs() - (half - r)
+    let dy = (y - 512.0).abs() - (half - r)
+    let ox = if dx > 0.0 { dx } else { 0.0 }
+    let oy = if dy > 0.0 { dy } else { 0.0 }
+    let d = std.f32.sqrt(ox * ox + oy * oy) - r
+    if d <= 0.0 - 0.5 { 1.0 } else if d >= 0.5 { 0.0 } else { 0.5 - d }
+}

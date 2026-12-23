@@ -1,0 +1,56 @@
+namespace typeo
+
+priv fn with_text(move text: str) -> typeo.app.App needs { std.sys.Fs } fails { std.sys.IoError } {
+    let a = typeo.app.App.new(typeo.proof.load_type()?, "/none", typeo.shelf.Prefs.parse(""))
+    a.name = .Some("n")
+    a.load_text(move text, 0)
+    a
+}
+
+priv fn drawn(text: str) -> Option<image.Image> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = typeo.studio.Studio.new("/none")
+    let .Some(png) = picture(with_text(text.clone())?, mut s)? else { return .None }
+    (try image.decode(png, image.Caps { max_pixels: image.MAX_RASTER_PIXELS })).ok()
+}
+
+test "a picture shows emoji, and an empty note makes one too" {
+    provide { std.sys.Host } {
+        let .Some(p) = drawn("ok 🟢 ok")? else { assert false; return }
+        let green: u64 = 0
+        for i in 0..(p.pixels.len() / 4) { if p.pixels[i * 4 + 1].to_u64() > p.pixels[i * 4].to_u64() + 60 { green += 1 } }
+        assert green > 300
+        assert drawn("")? is .Some(_)
+    }
+}
+
+test "a long note still makes a picture, and one far too long says so" {
+    provide { std.sys.Host } {
+        let text: str = ""
+        for i in 0..900u64 { text.push("line $i\n") }
+        let .Some(p) = drawn(text)? else { assert false; return }
+        assert p.w == 768 && p.h > 20000
+        for _ in 0..3u64 { text = "$text$text" }
+        assert drawn(text)? is .None
+    }
+}
+
+test "an exported picture of a note holds the note's own pictures" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/typeo-export-test"
+        std.sys.Fs.make_dir_all(dir)?
+        let px: Vec<u8> = []
+        for _ in 0..(200u64 * 100) { px.push(0); px.push(200); px.push(0); px.push(255) }
+        std.sys.Fs.write("$dir/green.png", image.png_encode(image.Image { w: 200, h: 100, pixels: move px })?)?
+        let a = with_text("one\n\n![a](green.png)\n\n![b](gone.png)")?
+        a.shelf.dir = dir.clone()
+        let s = typeo.studio.Studio.new("/none")
+        a.relay()
+        assert s.album.measure(dir, mut a.page)
+        let .Some(png) = picture(a, mut s)? else { assert false; return }
+        let out = image.decode(png, image.Caps { max_pixels: image.MAX_RASTER_PIXELS })?
+        let green: u64 = 0
+        for i in 0..(out.pixels.len() / 4) { if out.pixels[i * 4 + 1].to_u64() > out.pixels[i * 4].to_u64() + 100 { green += 1 } }
+        // 200 by 100 points at two pixels a point, less the torn edge.
+        assert green > 70_000 && green < 80_001
+    }
+}

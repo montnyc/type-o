@@ -1,0 +1,496 @@
+/// Runs one WGSL shader on the graphics card and hands the window the picture, with Metal called
+/// straight from Blood. Nothing here blocks: the shader compiles on Metal's own threads after `open`,
+/// and a drawing is shown one frame after it was asked for, once the card has finished it. So the
+/// window never reads a picture that is still being drawn. Until then `draw` returns none.
+///
+/// If Metal, the window or the shader is missing something, there is no effect and no error.
+namespace typeo.gpu
+
+/// Any Metal object. It counts nothing by itself: every `new` here has one `release`.
+@derive(Copy, Eq)
+@repr(transparent) pub struct Obj { priv raw: u64 }
+/// A name an object is kept under, for the hand-over from Metal's threads.
+@derive(Copy)
+@repr(transparent) pub struct Key { priv raw: u64 }
+
+/// A box of texels, laid out the way Metal wants it.
+@repr(C) @derive(Copy)
+pub struct Region { x: u64, y: u64, z: u64, w: u64, h: u64, d: u64 }
+
+pub extern service Metal {
+    fn default_device() -> Option<Obj> = "MTLCreateSystemDefaultDevice"
+    fn devices() -> Obj = "MTLCopyAllDevices"
+    @objc("count") fn count(list: Obj) -> u64
+    @objc("firstObject") fn first(list: Obj) -> Option<Obj>
+    fn retain(o: Obj) -> Obj = "objc_retain"
+    fn release(o: Obj) = "objc_release"
+    fn pool_push() -> Obj = "objc_autoreleasePoolPush"
+    fn pool_pop(p: Obj) = "objc_autoreleasePoolPop"
+    fn key(name: std.ffi.CStr) -> Key = "sel_registerName"
+    /// These two take a lock inside, so one thread can leave an object and another can find it.
+    fn leave(on: Obj, key: Key, value: Option<Obj>, how: u64) = "objc_setAssociatedObject"
+    fn find(on: Obj, key: Key) -> Option<Obj> = "objc_getAssociatedObject"
+
+    @objc_class("NSString") fn string_class() -> Obj
+    @objc("stringWithUTF8String:") fn string(cls: Obj, s: std.ffi.CStr) -> Option<Obj>
+    @objc_class("MTLCompileOptions") fn options_class() -> Obj
+    @objc_class("MTLRenderPipelineDescriptor") fn pipeline_class() -> Obj
+    @objc_class("MTLRenderPassDescriptor") fn pass_class() -> Obj
+    @objc_class("MTLTextureDescriptor") fn texture_class() -> Obj
+    @objc("new") fn new(cls: Obj) -> Obj
+    @objc("setMathMode:") fn set_math_mode(o: Obj, mode: i64)
+
+    @objc("newCommandQueue") fn new_queue(device: Obj) -> Option<Obj>
+    @objc("newLibraryWithSource:options:completionHandler:") fn compile(device: Obj, source: Obj, options: Obj, done: objc.ObjcBlock<fn(Option<Obj>, Option<Obj>) -> ()>)
+    @objc("newFunctionWithName:") fn new_function(library: Obj, name: Obj) -> Option<Obj>
+    @objc("setVertexFunction:") fn set_vertex(d: Obj, f: Obj)
+    @objc("setFragmentFunction:") fn set_fragment(d: Obj, f: Obj)
+    @objc("newRenderPipelineStateWithDescriptor:completionHandler:") fn build(device: Obj, d: Obj, done: objc.ObjcBlock<fn(Option<Obj>, Option<Obj>) -> ()>)
+    @objc_block("repeatable") fn when_done(f: (Option<Obj>, Option<Obj>) -> ()) -> objc.ObjcBlock<fn(Option<Obj>, Option<Obj>) -> ()>
+
+    @objc("texture2DDescriptorWithPixelFormat:width:height:mipmapped:") fn texture_of(cls: Obj, format: u64, w: u64, h: u64, mips: bool) -> Obj
+    @objc("setUsage:") fn set_usage(d: Obj, bits: u64)
+    @objc("setStorageMode:") fn set_storage(d: Obj, mode: u64)
+    @objc("newTextureWithDescriptor:") fn new_texture(device: Obj, d: Obj) -> Option<Obj>
+
+    @objc("replaceRegion:mipmapLevel:withBytes:bytesPerRow:") fn write(t: Obj, move area: Region, level: u64, @ptr data: [u16], row_bytes: u64)
+    @objc("setFragmentTexture:atIndex:") fn set_picture(e: Obj, t: Obj, i: u64)
+
+    @objc("colorAttachments") fn colors(d: Obj) -> Obj
+    @objc("objectAtIndexedSubscript:") fn at(list: Obj, i: u64) -> Obj
+    @objc("setPixelFormat:") fn set_format(a: Obj, format: u64)
+    @objc("setTexture:") fn set_texture(a: Obj, t: Obj)
+    @objc("setLoadAction:") fn set_load(a: Obj, how: u64)
+    @objc("setStoreAction:") fn set_store(a: Obj, how: u64)
+
+    @objc("commandBuffer") fn commands(queue: Obj) -> Option<Obj>
+    @objc("renderCommandEncoderWithDescriptor:") fn encoder(commands: Obj, pass: Obj) -> Option<Obj>
+    @objc("setRenderPipelineState:") fn set_pipeline(e: Obj, p: Obj)
+    @objc("setFragmentBytes:length:atIndex:") fn set_floats(e: Obj, @ptr data: [f32], bytes: u64, i: u64)
+    @objc("setFragmentBytes:length:atIndex:") fn set_bytes(e: Obj, @ptr data: [u8], bytes: u64, i: u64)
+    @objc("drawPrimitives:vertexStart:vertexCount:") fn draw(e: Obj, kind: u64, from: u64, count: u64)
+    @objc("endEncoding") fn end(e: Obj)
+    @objc("commit") fn commit(commands: Obj)
+    @objc("status") fn status(commands: Obj) -> u64
+    @objc("GPUStartTime") fn started(commands: Obj) -> f64
+    @objc("GPUEndTime") fn ended(commands: Obj) -> f64
+}
+
+/// 8 bits a channel, stored as sRGB: the card writes and reads light, and dark tones keep their steps.
+const FORMAT: u64 = 71
+/// Four half floats a texel.
+const HALVES: u64 = 115
+/// The paper is this many texels wide and high, two to a point, as in ink.blood.
+const TILE: u64 = 512
+const PICTURES: u64 = 3
+pub const SLOTS: u64 = 3
+/// `rest` keeps pictures up to this many pixels.
+const SMALL: u64 = 512 * 512
+/// The window has 64 places for pictures made elsewhere. These are the last three.
+const FIRST_PLACE: u32 = 62
+
+@derive(Copy)
+struct Picture {
+    texture: Obj
+    pass: Obj
+    /// The drawing, while the card may still be busy with it.
+    commands: Option<Obj>
+    turn: u64
+    /// The last window frame that may read it. It is not drawn over until that frame is done.
+    read_by: u64
+}
+
+struct Slot {
+    pictures: Vec<Picture> = []
+    w: u64 = 0
+    h: u64 = 0
+    turn: u64 = 0
+    /// The picture the window has now.
+    shown: Option<u64> = .None
+    /// Pictures from before this turn belong to an effect that is over.
+    since: u64 = 1
+    /// Which effect the slot draws. A new kind or seed, or an age that goes back, means a new effect.
+    kind: u32 = 0
+    seed: u32 = 0
+    age: f32 = -1.0
+}
+
+enum Stage { Compiling, Building, Ready, Broken }
+
+pub struct Gpu {
+    device: Obj
+    queue: Obj
+    pipeline: Option<Obj>
+    /// The paper, if the shader reads it.
+    sheet: Option<Obj> = .None
+    stage: Stage
+    done: Key
+    failed: Key
+    slots: Vec<Slot>
+    /// The numbers for the shader, filled up to the size it reads.
+    numbers: Vec<u8>
+    /// How long the card took for the last finished drawing, for tests.
+    gpu_ms: f64 = 0.0
+}
+
+priv fn wgsl_of(c: typeo.ink.Rgb) -> str { "vec3f(${c.r.to_f32() / 255.0}, ${c.g.to_f32() / 255.0}, ${c.b.to_f32() / 255.0})" }
+
+/// Turns what `shade` returns into what the window needs. `shade` gives gamma-coded color and plain
+/// alpha, to be mixed the usual way. The window adds light instead, which would make a half-strength
+/// red too bright. So this works out the mix over the page color itself and sends premultiplied light
+/// that gives exactly that mix on the page. Over ink it lets the same share of the ink through.
+priv fn for_window(source: str) -> str {
+    let night = wgsl_of(typeo.skin.of(true).page)
+    let day = wgsl_of(typeo.skin.of(false).page)
+    let inner = source.replace("fn shade(", "fn blood_shade(")
+    """
+$inner
+
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+  let c = blood_shade(uv, px);
+  let a = clamp(c.a, 0.0, 1.0);
+  if (a <= 0.0) { return vec4f(0.0); }
+  let page = select($day, $night, params.dark == 1u);
+  let through = srgb_to_linear(vec3f(1.0 - a)).x;
+  let mixed = srgb_to_linear(mix(page, clamp(c.rgb, vec3f(0.0), vec3f(1.0)), a));
+  return vec4f(max(mixed - srgb_to_linear(page) * through, vec3f(0.0)), 1.0 - through);
+}
+"""
+}
+
+const PAPER: str = "fn paper("
+/// A number no shader would use. It marks the line in the Metal source that must read the paper.
+const MARK: str = "70707.0"
+
+/// Where the function that starts at `from` ends, just past its last brace. Comments do not count.
+priv fn end_of(s: str, from: u64) -> Option<u64> {
+    let deep: u64 = 0
+    let i = from
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '/' && i + 1 < s.len() && s.byte(i + 1) == '/' { while i < s.len() && s.byte(i) != '\n' { i += 1 }; continue }
+        if c == '{' { deep += 1 }
+        if c == '}' {
+            if deep <= 1 { return .Some(i + 1) }
+            deep -= 1
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Swaps the body of `paper` for one marked line. The line reads `frame`, so the shader package hands
+/// the frame to everything that calls `paper`, and the paper can travel with it.
+priv fn mark_paper(source: str) -> str {
+    let .Some(from) = std.text.find_sub_in(source, 0, source.len(), PAPER) else { return source.clone() }
+    let .Some(to) = end_of(source, from) else { return source.clone() }
+    let before = source[0..from].clone()
+    let after = source[to..source.len()].clone()
+    "${before}fn paper(p: vec2f) -> vec3f { return vec3f(p, frame.seed * $MARK); }$after"
+}
+
+/// Makes the marked line read the app's own paper. Metal lets a struct hold a picture, so the frame
+/// that functions pass along becomes one that holds the paper too. Without the mark, nothing changes.
+priv fn read_paper(msl: str) -> str {
+    let .Some(at) = std.text.find_sub_in(msl, 0, msl.len(), "${MARK}f") else { return msl.clone() }
+    let from = at
+    while from > 0 && msl.byte(from - 1) != '\n' { from -= 1 }
+    let to = at
+    while to < msl.len() && msl.byte(to) != '\n' { to += 1 }
+    let before = msl[0..from].clone()
+    let after = msl[to..msl.len()].clone()
+    let line = "  constexpr sampler paper_s(coord::normalized, address::repeat, filter::linear);\n  return _f.paper.sample(paper_s, v0 / 256.0f, level(0.0f)).xyz;"
+    // First every function takes the new frame. Then the two that Metal calls build it.
+    let held = "struct Held { float2 resolution; float time; float dpr; float2 pointer; float seed; texture2d<float> paper; };"
+    let build = "  const Held _f = { _g.resolution, _g.time, _g.dpr, _g.pointer, _g.seed, _t };"
+    "$before$line$after"
+        .replace("constant Frame &_f [[buffer(0)]], constant Params &_p [[buffer(1)]]) {\n", "constant Frame &_g [[buffer(0)]], constant Params &_p [[buffer(1)]], texture2d<float> _t [[texture(0)]]) {\n$build\n")
+        .replace("constant Frame &_f", "thread const Held &_f")
+        .replace("static_assert(sizeof(Frame) == 32, \"\");", "static_assert(sizeof(Frame) == 32, \"\");\n$held")
+}
+
+/// The shader as Metal source, and how many bytes its numbers take.
+pub fn translate(source: str) -> (str, u64) fails { shader.Error } {
+    let sh = shader.load_source("blood", for_window(mark_paper(source)))?
+    let bytes = shader.pack_params(sh.schema, shader.default_values(sh.schema)).len()
+    (read_paper(sh.msl()?), bytes)
+}
+
+priv fn wants_paper(msl: str) -> bool { msl.contains("texture2d<float> _t [[texture(0)]]") }
+
+/// The window's own graphics card. Asking for the list is faster than asking for the default
+/// one, and gives the same card on a Mac with only one.
+priv fn card() -> Option<Obj> needs { Metal } {
+    let pool = Metal.pool_push()
+    defer Metal.pool_pop(pool)
+    let all = Metal.devices()
+    defer Metal.release(all)
+    if Metal.count(all) == 1 { if Metal.first(all) is .Some(only) { return .Some(Metal.retain(only)) } }
+    Metal.default_device()
+}
+
+/// The paper's three numbers for each texel, as one picture. Half floats keep the sign and range.
+priv fn sheet_of(device: Obj, fiber: [f32], mottle: [f32], relief: [f32]) -> Option<Obj> needs { Metal } {
+    let texels: Vec<u16> = Vec.with_capacity(TILE * TILE * 4)
+    for i in 0..TILE * TILE {
+        texels.push(fiber[i].to_f16().to_bits())
+        texels.push(mottle[i].to_f16().to_bits())
+        texels.push(relief[i].to_f16().to_bits())
+        texels.push(0)
+    }
+    let plan = Metal.texture_of(Metal.texture_class(), HALVES, TILE, TILE, false)
+    let .Some(sheet) = Metal.new_texture(device, plan) else { return .None }
+    Metal.write(sheet, Region { x: 0, y: 0, z: 0, w: TILE, h: TILE, d: 1 }, 0, texels, TILE * 8)
+    .Some(sheet)
+}
+
+/// Starts compiling `source` and returns at once. Call it after the window is open. The three lists
+/// are the page's own `Grain`. A shader with a function `paper` reads them instead of its own body.
+pub fn Gpu.open(source: str, fiber: [f32], mottle: [f32], relief: [f32], mut w: ui.Window) -> Option<Gpu> needs { Metal, objc.BlockSys, objc.BlockRuntime } {
+    if !w.has_cap(ui.CAP_EXTERNAL_TEX) { return .None }
+    if fiber.len() != TILE * TILE || mottle.len() != TILE * TILE || relief.len() != TILE * TILE { return .None }
+    let .Some((text, param_bytes)) = (try translate(source)).ok() else { return .None }
+    let .Some(device) = card() else { return .None }
+    let .Some(queue) = Metal.new_queue(device) else { Metal.release(device); return .None }
+    let g = Gpu {
+        device, queue, pipeline: .None, stage: .Compiling, numbers: Vec.filled(param_bytes, 0u8)
+        done: Metal.key(std.ffi.cstr_static("typeoDone")), failed: Metal.key(std.ffi.cstr_static("typeoFailed"))
+        slots: [Slot {} for _ in 0..SLOTS]
+    }
+    let pool = Metal.pool_push()
+    defer Metal.pool_pop(pool)
+    if wants_paper(text) {
+        g.sheet = sheet_of(device, fiber, mottle, relief)
+        if g.sheet is .None { g.stage = .Broken; return .Some(g) }
+    }
+    let options = Metal.new(Metal.options_class())
+    defer Metal.release(options)
+    // 0 is the safe mode. Blood's shader package asks for it.
+    Metal.set_math_mode(options, 0)
+    provide { std.mem.Arena } {
+        let made = (try std.ffi.CStr.from_str(text)).ok()
+        let words: Option<Obj> = if made is .Some(c) { Metal.string(Metal.string_class(), c) } else { .None }
+        if words is .Some(t) {
+            let done = g.promise()
+            Metal.compile(g.device, t, options, done)
+            objc.block_release(move done)
+        } else { g.stage = .Broken }
+    }
+    .Some(g)
+}
+
+/// Keep the object, with a lock around it.
+const KEEP: u64 = 769
+
+/// A block Metal calls from its own thread when something is made. It leaves the result on the queue,
+/// where `ready` looks for it. The block holds the queue until then, so `close` is safe at any time.
+priv fn Gpu.promise(g: Gpu) -> objc.ObjcBlock<fn(Option<Obj>, Option<Obj>) -> ()> needs { Metal } {
+    let queue = Metal.retain(g.queue)
+    let done = g.done
+    let failed = g.failed
+    Metal.when_done() { made, _ =>
+        if made is .Some(_) { Metal.leave(queue, done, made, KEEP) } else { Metal.leave(queue, failed, .Some(Metal.string_class()), KEEP) }
+        Metal.release(queue)
+    }
+}
+
+/// What Metal's thread left, now ours to release.
+priv fn Gpu.take(g: Gpu) -> Option<Obj> needs { Metal } {
+    let .Some(made) = Metal.find(g.queue, g.done) else { return .None }
+    let _ = Metal.retain(made)
+    Metal.leave(g.queue, g.done, .None, KEEP)
+    .Some(made)
+}
+
+/// True once the shader can draw. Each call does at most one short step.
+pub fn Gpu.ready(mut g: Gpu) -> bool needs { Metal, objc.BlockSys, objc.BlockRuntime } {
+    match g.stage {
+        .Ready => return true
+        .Broken => return false
+        _ => {}
+    }
+    let pool = Metal.pool_push()
+    defer Metal.pool_pop(pool)
+    if Metal.find(g.queue, g.failed) is .Some(_) { g.stage = .Broken; return false }
+    let .Some(made) = g.take() else { return false }
+    if g.stage is .Building { g.pipeline = .Some(made); g.stage = .Ready; return true }
+    g.stage = if g.build(made) { .Building } else { .Broken }
+    Metal.release(made)
+    false
+}
+
+/// True if the shader or Metal failed. There will be no effects.
+pub fn Gpu.broken(g: Gpu) -> bool { g.stage is .Broken }
+
+priv fn named(library: Obj, name: std.ffi.CStr) -> Option<Obj> needs { Metal } {
+    let .Some(s) = Metal.string(Metal.string_class(), name) else { return .None }
+    Metal.new_function(library, s)
+}
+
+priv fn Gpu.build(g: Gpu, library: Obj) -> bool needs { Metal, objc.BlockSys, objc.BlockRuntime } {
+    let .Some(corners) = named(library, std.ffi.cstr_static("shader_vs")) else { return false }
+    defer Metal.release(corners)
+    let .Some(color) = named(library, std.ffi.cstr_static("shader_fs")) else { return false }
+    defer Metal.release(color)
+    let plan = Metal.new(Metal.pipeline_class())
+    defer Metal.release(plan)
+    Metal.set_vertex(plan, corners)
+    Metal.set_fragment(plan, color)
+    Metal.set_format(Metal.at(Metal.colors(plan), 0), FORMAT)
+    let done = g.promise()
+    Metal.build(g.device, plan, done)
+    objc.block_release(move done)
+    true
+}
+
+/// Draws one effect in slot 0, 1 or 2 and returns the picture to show in its place, `px_w` by `px_h`
+/// pixels large. Call it once a frame for each live effect. The picture is the newest finished one,
+/// so it is a frame old, and there is none for the first frame of an effect. `paper_x` and `paper_y`
+/// say which point of the paper lies under the picture's top left corner. The shader finds them in
+/// `frame.pointer`.
+pub fn Gpu.draw(mut g: Gpu, mut w: ui.Window, slot: u64, params: [u8], px_w: u64, px_h: u64, time_s: f32, dpr: f32, paper_x: f32, paper_y: f32) -> Option<ui.ImageId>
+    needs { Metal, objc.BlockSys, objc.BlockRuntime, ui.WindowHost, ui.MacUnsafeHost } {
+    if slot >= SLOTS || params.len() > g.numbers.len() || params.len() + 15 < g.numbers.len() || params.len() < 40 || px_w == 0 || px_h == 0 || px_w > 16384 || px_h > 16384 { return .None }
+    if !g.ready() { return .None }
+    let .Some(pipeline) = g.pipeline else { return .None }
+    let pool = Metal.pool_push()
+    defer Metal.pool_pop(pool)
+    let place = ui.ExternalSlot { raw: FIRST_PLACE + slot.to_u32() }
+
+    if g.slots[slot].w != px_w || g.slots[slot].h != px_h {
+        g.empty(slot, mut w)
+        if !g.fill(slot, px_w, px_h) { g.empty(slot, mut w); return .None }
+    }
+    let kind = word(params, 0)
+    let age = std.f32.from_bits(word(params, 8))
+    let seed = word(params, 36)
+    if g.slots[slot].kind != kind || g.slots[slot].seed != seed || age < g.slots[slot].age {
+        g.slots[slot].since = g.slots[slot].turn + 1
+        g.slots[slot].kind = kind
+        g.slots[slot].seed = seed
+        g.slots[slot].age = -1.0
+    }
+
+    // Look for the newest finished picture, and hand it to the window.
+    let best: Option<u64> = .None
+    let best_turn: u64 = 0
+    for i in 0..PICTURES {
+        let p = g.slots[slot].pictures[i]
+        if p.commands is .Some(c) {
+            let state = Metal.status(c)
+            if state < 4 { continue }
+            if state == 4 { g.gpu_ms = (Metal.ended(c) - Metal.started(c)) * 1000.0 }
+            Metal.release(c)
+            g.slots[slot].pictures[i].commands = .None
+            // The card refused it, for example because it took too long. Do not try again.
+            if state > 4 { g.stage = .Broken; return .None }
+        }
+        if p.turn >= g.slots[slot].since && p.turn > best_turn { best = .Some(i); best_turn = p.turn }
+    }
+    let host = w.core.host_handle()
+    if best is .Some(i) {
+        let old = g.slots[slot].shown
+        if old != .Some(i) {
+            // A frame the window has built but not sent yet names the old picture. Changing it now
+            // would make the window drop that frame.
+            if w.has_pending_submit() {
+                let .Some(o) = old else { return .None }
+                return if g.slots[slot].pictures[o].turn >= g.slots[slot].since { .Some(ui.ImageId.external(place)) } else { .None }
+            }
+            if !w.bind_external(place, .MetalTexture, g.slots[slot].pictures[i].texture.raw, true) { g.stage = .Broken; return .None }
+            if old is .Some(o) { g.slots[slot].pictures[o].read_by = ui.WindowHost.gpu_fence(host, 0) }
+            g.slots[slot].shown = .Some(i)
+        }
+    }
+    let answer: Option<ui.ImageId> = if best is .Some(_) { .Some(ui.ImageId.external(place)) } else { .None }
+
+    // Several turns of the loop can fall in one frame. One picture is enough.
+    if age - g.slots[slot].age < 0.004 { return answer }
+
+    // Write over the oldest picture nobody reads or draws. If the card is behind, skip this one.
+    let next: Option<u64> = .None
+    for i in 0..PICTURES {
+        let p = g.slots[slot].pictures[i]
+        if p.commands is .Some(_) || g.slots[slot].shown == .Some(i) { continue }
+        if p.read_by != 0 && ui.WindowHost.gpu_fence(host, p.read_by) != 0 { continue }
+        if next is .Some(n) { if g.slots[slot].pictures[n].turn <= p.turn { continue } }
+        next = .Some(i)
+    }
+    let .Some(n) = next else { return answer }
+    let .Some(c) = Metal.commands(g.queue) else { return answer }
+    let .Some(e) = Metal.encoder(c, g.slots[slot].pictures[n].pass) else { return answer }
+    let frame: [f32; 8] = [px_w.to_f32(), px_h.to_f32(), time_s, dpr, paper_x, paper_y, 0.0, 0.0]
+    Metal.set_pipeline(e, pipeline)
+    Metal.set_floats(e, frame, 32, 0)
+    for i in 0..params.len() { g.numbers[i] = params[i] }
+    Metal.set_bytes(e, g.numbers, g.numbers.len(), 1)
+    if g.sheet is .Some(t) { Metal.set_picture(e, t, 0) }
+    Metal.draw(e, 3, 0, 3)
+    Metal.end(e)
+    Metal.commit(c)
+    g.slots[slot].turn += 1
+    g.slots[slot].age = age
+    g.slots[slot].pictures[n].commands = .Some(Metal.retain(c))
+    g.slots[slot].pictures[n].turn = g.slots[slot].turn
+    answer
+}
+
+priv fn word(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24) }
+
+priv fn Gpu.fill(mut g: Gpu, slot: u64, w: u64, h: u64) -> bool needs { Metal } {
+    let plan = Metal.texture_of(Metal.texture_class(), FORMAT, w, h, false)
+    // Drawn into, then read by the window, and never touched by the processor.
+    Metal.set_usage(plan, 5)
+    Metal.set_storage(plan, 2)
+    for _ in 0..PICTURES {
+        let .Some(texture) = Metal.new_texture(g.device, plan) else { return false }
+        let pass = Metal.new(Metal.pass_class())
+        let color = Metal.at(Metal.colors(pass), 0)
+        Metal.set_texture(color, texture)
+        // The shader covers every pixel, so what was there does not matter.
+        Metal.set_load(color, 0)
+        Metal.set_store(color, 1)
+        g.slots[slot].pictures.push(Picture { texture, pass, commands: .None, turn: 0, read_by: 0 })
+    }
+    g.slots[slot].w = w
+    g.slots[slot].h = h
+    true
+}
+
+/// Lets a slot's pictures go. Work still on the card holds on to its own until it is done.
+priv fn Gpu.free(mut g: Gpu, slot: u64) needs { Metal } {
+    for p in g.slots[slot].pictures {
+        if p.commands is .Some(c) { Metal.release(c) }
+        Metal.release(p.pass)
+        Metal.release(p.texture)
+    }
+    g.slots[slot].pictures.clear()
+    g.slots[slot].shown = .None
+    g.slots[slot].w = 0
+    g.slots[slot].h = 0
+    g.slots[slot].age = -1.0
+}
+
+priv fn Gpu.empty(mut g: Gpu, slot: u64, mut w: ui.Window) needs { Metal, ui.WindowHost } {
+    if g.slots[slot].shown is .Some(_) { w.clear_external(ui.ExternalSlot { raw: FIRST_PLACE + slot.to_u32() }) }
+    g.free(slot)
+}
+
+/// Call this when no effect is alive. It frees the large pictures, and costs nothing if there are none.
+pub fn Gpu.rest(mut g: Gpu, mut w: ui.Window) needs { Metal, ui.WindowHost } {
+    for i in 0..SLOTS { if g.slots[i].w * g.slots[i].h > SMALL { g.empty(i, mut w) } }
+}
+
+/// Lets everything go. The window keeps the last picture it was given until it closes.
+pub fn Gpu.close(mut g: Gpu) needs { Metal } {
+    if g.device.raw == 0 { return }
+    for i in 0..SLOTS { g.free(i) }
+    if g.pipeline is .Some(p) { Metal.release(p) }
+    if g.sheet is .Some(t) { Metal.release(t) }
+    Metal.release(g.queue)
+    Metal.release(g.device)
+    g.pipeline = .None
+    g.sheet = .None
+    g.stage = .Broken
+    g.device = Obj { raw: 0 }
+}

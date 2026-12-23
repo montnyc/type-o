@@ -1,0 +1,450 @@
+namespace typeo.app
+
+priv fn desk(text: str) -> App needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(f) = typeo.font.Face.parse(std.sys.Fs.read("/System/Library/Fonts/Supplemental/Georgia.ttf")?, 0) else { fail std.sys.IoError { kind: .Invalid, path: "Georgia" } }
+    let a = App.new(typeo.lay.Type { faces: [move f], slots: [0, 0, 0, 0, 0, 0, 0, 0, 0] }, "/none", typeo.shelf.Prefs.parse(""))
+    a.name = .Some("n")
+    a.now_ns = 1
+    a.load_text(text.clone(), text.len())
+    a
+}
+
+priv fn type_in(mut a: App, text: str) { a.update(.Page { at: .Text { text: text.clone() } }) }
+priv fn press(mut a: App, key: ui.KeyIn, m: ui.Mods) { a.update(.Page { at: .Key { key, mods: m } }) }
+
+test "typing, arrows and shortcuts drive the page" {
+    provide { std.sys.Host } {
+        let a = desk("- [ ] milk")?
+        press(mut a, .Enter, ui.Mods {})
+        type_in(mut a, "eggs")
+        assert a.buf.text == "- [ ] milk\n- [ ] eggs"
+        press(mut a, .Enter, ui.Mods { cmd: true })
+        assert a.buf.text == "- [ ] milk\n- [x] eggs"
+        press(mut a, .Char { ch: 'z' }, ui.Mods { cmd: true })
+        assert a.buf.text == "- [ ] milk\n- [ ] eggs"
+        press(mut a, .Up, ui.Mods {})
+        assert a.buf.caret <= 10
+        press(mut a, .Right, ui.Mods { cmd: true })
+        assert a.buf.caret == 10
+        press(mut a, .Left, ui.Mods { cmd: true })
+        assert a.buf.caret == 6
+        // Left from the first word goes past the drawn checkbox, not into it.
+        press(mut a, .Left, ui.Mods {})
+        assert a.buf.caret == 6
+    }
+}
+
+test "clicking a drawn checkbox ticks it" {
+    provide { std.sys.Host } {
+        let a = desk("hello\n- [ ] milk")?
+        let q: view typeo.lay.Para = a.page.paras[1]
+        let (bx, by, side) = typeo.page.check_box(q, q.rows[0].size)
+        let x = a.text_x() + bx + side * 0.5
+        let y = q.y + q.rows[0].y + by + side * 0.5 + TOP_PAD - a.scroll
+        a.update(.Page { at: .Press { x, y, clicks: 1, shift: false, cmd: false } })
+        assert a.buf.text == "hello\n- [x] milk"
+    }
+}
+
+test "a note in the trash cannot be edited" {
+    provide { std.sys.Host } {
+        let a = desk("gone")?
+        a.trashed = true
+        type_in(mut a, "x")
+        press(mut a, .Backspace, ui.Mods {})
+        assert a.buf.text == "gone"
+        assert !a.toast.is_empty()
+    }
+}
+
+test "find steps round the matches and replace all undoes at once" {
+    provide { std.sys.Host } {
+        let a = desk("ink pen ink pen ink")?
+        a.find.set("ink")
+        a.update(.OpenFind)
+        assert a.hits.len() == 3
+        a.update(.FindStep { back: true })
+        assert a.buf.start() == 16
+        a.swap.set("blood")
+        a.update(.ReplaceAll)
+        assert a.buf.text == "blood pen blood pen blood"
+        a.act(.Undo)
+        assert a.buf.text == "ink pen ink pen ink"
+    }
+}
+
+test "ink stops being wet, so an idle page stops drawing" {
+    provide { std.sys.Host } {
+        let a = desk("")?
+        type_in(mut a, "x")
+        a.clock(1_000_000_000, 0)
+        assert a.wet()
+        a.clock(9_000_000_000, 0)
+        assert !a.wet()
+        assert a.buf.fresh.is_empty()
+    }
+}
+
+test "the toolbar fits the page at every window width and column choice" {
+    provide { std.sys.Host } {
+        let a = desk("x")?
+        for columns in 0..3u64 {
+            a.columns = columns
+            for w in 760..1700u64 {
+                a.win_w = w.to_f32()
+                assert typeo.desk.tools_w(a) <= a.page_w()
+            }
+        }
+    }
+}
+
+test "the columns button always changes what is shown" {
+    provide { std.sys.Host } {
+        let a = desk("x")?
+        for w in [800.0f32, 1240.0] {
+            a.win_w = w
+            for _ in 0..4u64 {
+                let before = a.cols()
+                a.update(.Flip { which: .Sidebar })
+                assert a.cols() != before
+            }
+        }
+    }
+}
+
+test "with fresh ink off, typing leaves nothing moving" {
+    provide { std.sys.Host } {
+        let a = desk("")?
+        a.clock(1_000, 0)
+        a.update(.Flip { which: .Run })
+        type_in(mut a, "still")
+        a.clock(2_000, 0)
+        assert !a.wet()
+        a.update(.Flip { which: .Run })
+        type_in(mut a, "wet")
+        a.clock(3_000, 0)
+        assert a.wet()
+    }
+}
+
+test "ticking a box splashes only when it becomes done, and only when blood may move" {
+    provide { std.sys.Host } {
+        let a = desk("- [ ] one")?
+        a.gory = true
+        a.clock(1_000, 0)
+        a.update(.Do { act: .Tick })
+        assert a.gore[0] is .Some(_)
+        a.clock(1_000_000_000, 0)
+        a.clock(20_000_000_000, 0)
+        assert a.gore[0] is .None && !a.wet()
+        a.update(.Do { act: .Tick })
+        assert a.gore[0] is .None
+        a.update(.Flip { which: .Run })
+        a.update(.Do { act: .Tick })
+        assert a.gore[0] is .None
+    }
+}
+
+test "a blot that has stopped growing asks for no frames, then dries and goes" {
+    provide { std.sys.Host } {
+        let a = desk("x")?
+        a.gory = true
+        a.clock(1_000_000_000, 0)
+        a.update(.Page { at: .Press { x: 300.0, y: 300.0, clicks: 1, shift: false, cmd: false } })
+        a.clock(1_000_000_001, 0)
+        a.clock(3_000_000_000, 0)
+        assert a.bleeding()[2] is .Some(_) && a.wet()
+        a.update(.Page { at: .Lift })
+        a.clock(3_000_000_002, 0)
+        a.clock(5_000_000_000, 0)
+        assert a.bleeding()[2] is .Some(_) && !a.wet()
+        a.clock(9_000_000_000, 0)
+        assert a.bleeding()[2] is .None
+    }
+}
+
+test "a pressed tool is inked, dries by itself, and stays dry with fresh ink off" {
+    provide { std.sys.Host } {
+        let a = desk("x")?
+        a.clock(1_000, 0)
+        a.update(.Show { panel: .More })
+        a.clock(5_000_000_000, 0)
+        // The ink is stamped with the time of this frame, however long the app sat idle before it.
+        assert a.icon_step(.More) == 1 && a.icon_step(.Ink) == 0
+        let last: u64 = 1
+        for ms in 0..800u64 {
+            a.clock(5_000_000_000 + ms * 1_000_000, 0)
+            let now = a.icon_step(.More)
+            assert now == 0 || now >= last
+            if now > 0 { last = now }
+        }
+        assert last == typeo.icon.STEPS && !a.wet()
+        a.run = false
+        a.update(.Show { panel: .More })
+        a.clock(6_000_000_000, 0)
+        assert a.icon_step(.More) == 0
+}
+}
+
+priv fn point(a: App, at: u64) -> (f32, f32) {
+    let s = a.page.spot(at)
+    (a.text_x() + s.x + 1.0, s.y + s.h * 0.5 + TOP_PAD - a.scroll)
+}
+
+priv fn down(mut a: App, at: u64, clicks: u32) -> (f32, f32) {
+    let (x, y) = point(a, at)
+    a.update(.Page { at: .Press { x, y, clicks, shift: false, cmd: false } })
+    (x, y)
+}
+
+test "a shaky double click keeps the word, and dragging on takes whole words" {
+    provide { std.sys.Host } {
+        let a = desk("one two three four")?
+        let (x, y) = down(mut a, 5, 2)
+        assert a.buf.selected() == "two"
+        a.update(.Page { at: .Drag { x: x + 1.0, y } })
+        assert a.buf.selected() == "two"
+        let (far, _) = point(a, 10)
+        a.update(.Page { at: .Drag { x: far, y } })
+        assert a.buf.selected().starts_with("two th")
+        let (back, _) = point(a, 1)
+        a.update(.Page { at: .Drag { x: back, y } })
+        assert a.buf.selected() == "ne two"
+    }
+}
+
+test "holding a drag past the bottom edge scrolls and selects as it goes" {
+    provide { std.sys.Host } {
+        let text: str = ""
+        for i in 0..200u64 { text.push("line $i\n") }
+        let a = desk(text)?
+        a.buf.place(0, false)
+        a.reveal()
+        let (x, _) = down(mut a, 0, 1)
+        a.update(.Page { at: .Drag { x: x + 30.0, y: a.page_h() + 60.0 } })
+        let before = a.buf.end()
+        let top = a.scroll
+        for _ in 0..10u64 { a.update(.Tick) }
+        assert a.scroll > top + 100.0
+        assert a.buf.start() == 0 && a.buf.end() > before + 40
+    }
+}
+
+test "find starts at the words picked, and steps from the caret" {
+    provide { std.sys.Host } {
+        let a = desk("ink a ink b ink c ink")?
+        a.buf.select(12, 15)
+        a.update(.OpenFind)
+        assert a.hit == 2
+        a.update(.FindStep { back: false })
+        assert a.buf.start() == 18
+        a.update(.FindStep { back: false })
+        assert a.buf.start() == 0
+        a.buf.place(8, false)
+        a.update(.FindStep { back: true })
+        assert a.buf.start() == 6
+        a.buf.place(10, false)
+        a.update(.FindStep { back: false })
+        assert a.buf.start() == 12
+    }
+}
+
+test "replace goes on to the next match even when the new words hold the old ones" {
+    provide { std.sys.Host } {
+        let a = desk("ink ink")?
+        a.buf.place(0, false)
+        a.find.set("ink")
+        a.update(.OpenFind)
+        a.swap.set("inky")
+        a.update(.ReplaceOne)
+        a.update(.ReplaceOne)
+        assert a.buf.text == "inky inky"
+    }
+}
+
+test "backspace at the start of a list item takes its whole marker" {
+    provide { std.sys.Host } {
+        let a = desk("one\n  - [ ] milk")?
+        a.buf.place(12, false)
+        press(mut a, .Backspace, ui.Mods {})
+        assert a.buf.text == "one\n  milk"
+        press(mut a, .Char { ch: 'z' }, ui.Mods { cmd: true })
+        assert a.buf.text == "one\n  - [ ] milk"
+    }
+}
+
+test "writing on without a pause still saves" {
+    provide { std.sys.Host } {
+        let a = desk("")?
+        let saves: u64 = 0
+        for i in 1..=60u64 {
+            a.clock(i * 200_000_000, 0)
+            type_in(mut a, "x")
+            a.update(.Beat)
+            for j in a.jobs { if j is .Save { saves += 1; a.saved_rev = a.buf.rev; a.kept_ns = a.now_ns } }
+            a.jobs.clear()
+        }
+        assert saves >= 2 && saves <= 4
+    }
+}
+
+test "the quick list follows the shelf when notes go away" {
+    provide { std.sys.Host } {
+        let a = desk("x")?
+        for n in ["a", "b", "c"] { a.shelf.notes.push(typeo.shelf.describe(n.clone(), n.clone(), 1, false)) }
+        a.relist()
+        a.update(.Show { panel: .Quick })
+        a.update(.QuickMove { down: true })
+        a.update(.QuickMove { down: true })
+        a.shelf.notes.truncate(1)
+        a.relist()
+        a.update(.QuickPick)
+        for i in a.quick_list { assert i < a.shelf.notes.len() }
+    }
+}
+
+test "every key at every place in a mixed note is safe, and undo brings it all back" {
+    provide { std.sys.Host } {
+        let text = "# Títle 🩸\n\n- [ ] a **b**\n    - c 👨‍👩‍👧\n1. x\n2. y\n> q\n```\ncode\n```\n| a | b |\n---\nlast"
+        let keys: [ui.KeyIn; 12] = [.Left, .Right, .Up, .Down, .Home, .End, .PageUp, .PageDown, .Backspace, .Delete, .Enter, .Tab]
+        let mods = [ui.Mods {}, ui.Mods { shift: true }, ui.Mods { opt: true }, ui.Mods { cmd: true }, ui.Mods { opt: true, shift: true }]
+        let a = desk(text)?
+        for at in 0..=text.len() {
+            if !text.is_char_boundary(at) { continue }
+            for k in keys {
+                for m in mods {
+                    a.buf.place(at, false)
+                    a.reveal()
+                    press(mut a, k, m)
+                    assert a.buf.text.is_char_boundary(a.buf.caret) && a.buf.text.is_char_boundary(a.buf.anchor)
+                    while a.buf.can_undo() { a.act(.Undo) }
+                    assert a.buf.text == text
+                }
+            }
+        }
+    }
+}
+
+test "a line of 10,000 letters wraps, moves and edits" {
+    provide { std.sys.Host } {
+        let line: str = ""
+        while line.len() < 10000 { line.push("a") }
+        let a = desk(line)?
+        assert a.page.order.len() > 50
+        press(mut a, .Up, ui.Mods {})
+        assert a.buf.caret < 10000
+        type_in(mut a, "b")
+        assert a.buf.text.len() == 10001
+        press(mut a, .Up, ui.Mods { cmd: true })
+        assert a.buf.caret == 0
+    }
+}
+
+test "a missing or silly preference becomes the normal one, and choices survive a restart" {
+    provide { std.sys.Host } {
+        let a = desk("x")?
+        for to in [0.0f32, 0.33, 1.0, 7.0] {
+            for which in [Slide.Bleed, Slide.Size, Slide.Width] { a.update(.Slide { which, to }) }
+            a.dark = !a.dark
+            a.update(.Flip { which: .Focus })
+            a.note_prefs()
+            let b = App.new(typeo.proof.load_type()?, "/none", typeo.shelf.Prefs.parse(a.prefs.text()))
+            assert b.bleed == a.bleed && b.size == a.size && b.width == a.width && b.dark == a.dark && b.focus == a.focus
+        }
+        let c = App.new(typeo.proof.load_type()?, "/none", typeo.shelf.Prefs.parse("size=900\nwidth=-3\nbleed=\ndark=yes\ncolumns=9"))
+        assert c.size == 15.0 && c.width == 680.0 && c.bleed == 0.5 && c.dark && c.columns == 2
+    }
+}
+
+test "a message from before the first frame is still there after it" {
+    provide { std.sys.Host } {
+        let a = desk("x")?
+        a.now_ns = 0
+        a.say("Your notes folder is lost.")
+        a.clock(900_000_000_000, 0)
+        assert !a.toast.is_empty()
+        a.clock(990_000_000_000, 0)
+        assert a.toast.is_empty()
+    }
+}
+
+test "the mark of a heading or quote is out of the way, and backspace takes it off" {
+    provide { std.sys.Host } {
+        let a = desk("one\n# two\n> three")?
+        a.buf.place(6, false)
+        assert a.page.spot(6).x == 0.0
+        press(mut a, .Left, ui.Mods {})
+        assert a.buf.caret == 3
+        press(mut a, .Right, ui.Mods {})
+        assert a.buf.caret == 6
+        press(mut a, .Backspace, ui.Mods {})
+        assert a.buf.text == "one\ntwo\n> three"
+        a.buf.place(10, false)
+        press(mut a, .Backspace, ui.Mods {})
+        assert a.buf.text == "one\ntwo\nthree"
+    }
+}
+
+test "turning fresh ink off shows plain ink but does not forget the heavy words" {
+    provide { std.sys.Host } {
+        let a = desk("loud")?
+        a.buf.press_hard(0, 4, 6)
+        a.run = false
+        a.clock(2_000, 1)
+        assert a.buf.load_at(1) == 0.0
+        a.run = true
+        a.clock(3_000, 1)
+        assert a.buf.load_at(1) == 1.0
+    }
+}
+
+priv fn missed(a: typeo.app.App) -> u64 {
+    let n: u64 = 0
+    for q in a.page.paras { for m in q.bad { if typeo.page.missed(a.buf, q, m) { n += 1 } } }
+    n
+}
+
+test "a misspelled word is marked once it is finished, and can be replaced from its panel" {
+    provide { std.sys.Host, typeo.spell.Speller } {
+        let a = desk("The nurse has a wierd")?
+
+        a.buf.place(a.buf.text.len(), false)
+        a.update(.Page { at: .Text { text: "d" } })
+        a.relay()
+        assert !typeo.spell.look(mut a, 5_000_000)
+        assert missed(a) == 0
+        a.update(.Page { at: .Text { text: " smile" } })
+        a.relay()
+        let _ = typeo.spell.look(mut a, 5_000_000)
+        assert missed(a) == 1
+        // Command and semicolon goes to it, and Return takes the first guess.
+        a.buf.place(0, false)
+        typeo.spell.next(mut a)
+        assert a.buf.selected() == "wierdd" && a.panel is .Word && !a.word.guesses.is_empty()
+        a.word.guesses = ["weird", "wired"]
+        a.update(.Page { at: .Key { key: .Down, mods: ui.Mods {} } })
+        a.update(.Page { at: .Key { key: .Up, mods: ui.Mods {} } })
+        a.update(.Page { at: .Key { key: .Enter, mods: ui.Mods {} } })
+        assert a.buf.text == "The nurse has a weird smile" && a.panel is .None
+        a.relay()
+        let _ = typeo.spell.look(mut a, 5_000_000)
+        assert missed(a) == 0
+        typeo.spell.next(mut a)
+        assert a.panel is .None && a.toast == "No misspelled words."
+        // One undo brings the word back.
+        a.update(.Do { act: .Undo })
+        assert a.buf.text == "The nurse has a wierdd smile"
+        a.relay()
+        let _ = typeo.spell.look(mut a, 5_000_000)
+        assert missed(a) == 1
+        // Typing closes the panel and goes on the page. So does Return when no word is picked.
+        a.show_word(16, 22, ["weird"], false)
+        a.update(.Page { at: .Key { key: .Enter, mods: ui.Mods {} } })
+        assert a.panel is .None && a.buf.text.contains("\n")
+        a.update(.Do { act: .Undo })
+        // Off means off.
+        a.update(.Flip { which: .Spell })
+        a.relay()
+        assert !typeo.spell.look(mut a, 5_000_000) && missed(a) == 0
+    }
+}

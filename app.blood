@@ -1,0 +1,1281 @@
+/// Everything the app knows and how each action changes it. Nothing here touches files or the
+/// window: work of that kind is queued as a `Job` and done by `main` between frames.
+namespace typeo.app
+
+pub const TOOLBAR: f32 = 52.0
+pub const RAIL: f32 = 196.0
+pub const LIST: f32 = 276.0
+pub const TOP_PAD: f32 = 56.0
+pub const FIND_BAR: f32 = 48.0
+/// The least space beside the words. Hung marks sit in it.
+priv const MARGIN: f32 = 48.0
+/// The narrowest window that shows both side columns and a page.
+pub const WIDE: f32 = 1060.0
+/// The line over the list that names the open place when the first column is hidden.
+pub const PLACE_BAR: f32 = 38.0
+
+@derive(Copy, Eq)
+pub enum Act {
+    Bold, Italic, Strike, Code, Link
+    Mark { pen: u64 }
+    Block { to: typeo.edit.Block }
+    Undo, Redo, Cut, Copy, Paste, SelectAll
+    Indent, Outdent, LineUp, LineDown, Tick, Picture, NextMiss
+}
+
+pub enum PageIn {
+    Press { x: f32, y: f32, clicks: u32, shift: bool, cmd: bool }
+    Drag { x: f32, y: f32 }
+    Lift
+    Wheel { dy: f32 }
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Text { text: str }
+    Compose { text: str }
+    Focus { on: bool }
+}
+
+@derive(Copy, Eq)
+pub enum Panel { None, Places, Heading, Ink, More, Quick, Word }
+
+/// A misspelled word, the words it could be, and which of them the arrow keys have reached. The one after
+/// the last teaches the Mac the word as it is.
+pub struct Word { from: u64 = 0, to: u64 = 0, guesses: Vec<str> = [], pick: u64 = std.u64.MAX }
+
+/// How long after a click on a misspelled word its panel opens. A double click must not open it.
+priv const ASK_NS: u64 = 280_000_000
+
+/// Where the keyboard should go next.
+@derive(Copy, Eq)
+pub enum Spot { Page, Search, Quick, Find, Cancel }
+
+@derive(Copy, Eq)
+pub enum Slide { Bleed, Size, Width }
+
+@derive(Copy, Eq)
+pub enum Toggle { Dark, Spell, Tidy, Focus, Typewriter, Run, Sidebar }
+
+/// What the button in a passing message does.
+@derive(Copy, Eq)
+pub enum Offer { None, PutBack, Restore, Untick }
+
+pub enum Msg {
+    Page { at: PageIn }
+    Do { act: Act }
+    Show { panel: Panel }
+    /// Puts one of the open panel's words in place of the misspelled one, or teaches the Mac that one.
+    TakeWord { i: u64 }
+    Choose { pick: typeo.shelf.Pick }
+    Open { name: str, trashed: bool }
+    OpenAt { name: str, at: u64 }
+    TickTask { name: str, at: u64, text: str }
+    TakeOffer
+    /// Opens the note above or below this one in the list.
+    Step { down: bool }
+    Nudge { which: Slide, up: bool }
+    ListWheel { dy: f32 }
+    Search { change: ui.FieldChange }
+    ClearSearch
+    /// Looks for the same words in every note.
+    SearchAll
+    /// The pointer moved over the page or the toolbar.
+    Stir { tools: bool }
+    FocusSearch
+    Quick { change: ui.FieldChange }
+    QuickMove { down: bool }
+    QuickPick
+    OpenFind
+    CloseFind
+    Find { change: ui.FieldChange }
+    Swap { change: ui.FieldChange }
+    FindStep { back: bool }
+    ReplaceOne
+    ReplaceAll
+    Slide { which: Slide, to: f32 }
+    Flip { which: Toggle }
+    New
+    Trash
+    Restore
+    AskEmpty
+    EmptyTrash
+    CancelAsk
+    Pin
+    Duplicate
+    Reveal
+    ExportHtml
+    ExportImage
+    CopyHtml
+    Import
+    ChooseFolder
+    Beat
+    Tick
+    Escape
+    Quit
+}
+
+/// Work that needs files, the clipboard or a system dialog.
+pub enum Job {
+    Save, New, MatchList, Check, Reload, Empty, SavePrefs, Paste, Reveal, ExportHtml, ExportImage, CopyHtml, Import, ChooseFolder, Pin, Duplicate
+    Open { name: str, trashed: bool, at: Option<u64> }
+    Trash { on: bool }
+    TickTask { name: str, at: u64, text: str }
+    PutBack { name: str }
+    AddPictures
+    NextMiss
+    Suggest { from: u64, to: u64 }
+    Learn { word: str }
+    Copy { text: str }
+    Url { url: str }
+}
+
+/// A drop left by holding the pen still. Positions are on the page, not the window.
+@derive(Copy)
+pub struct Drop { x: f32, y: f32, born_ns: u64, grown_ns: u64, held: bool }
+
+pub struct App {
+    shelf: typeo.shelf.Shelf
+    prefs: typeo.shelf.Prefs
+    type: typeo.lay.Type
+    buf: typeo.edit.Buffer
+    page: typeo.lay.Page
+    seen_rev: u64 = 0
+    seen_open: u64 = 0
+    /// The kind and styles at the caret, and the layout, caret and selection they were read for.
+    here_kind: typeo.mark.Kind = .Body
+    here_flags: u32 = 0
+    here_for: Option<(u64, u64, u64)> = .None
+    /// Something other than time has changed since the window was last drawn.
+    touched: bool = true
+
+    /// The open note. `none` before the first note exists.
+    name: Option<str> = .None
+    trashed: bool = false
+    /// When the file on disk was last written, as far as we know.
+    disk_ns: i64 = 0
+    /// When the notes folder itself last changed, as far as we know.
+    dir_ns: i64 = 0
+    saved_rev: u64 = 0
+    edited_ns: u64 = 0
+    /// When the words on the page and in the file were last the same.
+    kept_ns: u64 = 0
+
+    pick: typeo.shelf.Pick = .All
+    query: ui.TextField
+    list: Vec<u64> = []
+    tags: Vec<(str, u64)> = []
+    list_scroll: f32 = 0.0
+
+    find_open: bool = false
+    find: ui.TextField
+    swap: ui.TextField
+    hits: Vec<u64> = []
+    hit: u64 = 0
+    hits_rev: u64 = 0
+
+    quick: ui.TextField
+    quick_list: Vec<u64> = []
+    quick_at: u64 = 0
+
+    dark: bool = true
+    pen: u64 = 0
+    bleed: f32 = 0.5
+    size: f32 = 15.0
+    width: f32 = 680.0
+    tidy: bool = true
+    focus: bool = false
+    typewriter: bool = false
+    /// Whether fresh ink spreads and dries. Off for people who do not want movement.
+    run: bool = true
+    /// 0 hides both side columns, 1 shows the list, 2 shows both.
+    columns: u64 = 2
+
+    panel: Panel = .None
+    word: Word = Word {}
+    /// When a misspelled word was clicked. 0 when none waits for its panel.
+    ask_ns: u64 = 0
+    spelling: bool = true
+    /// Goes up when every line must be checked again.
+    spell_rev: u64 = 1
+    /// The language of the open note, and whether to look at it again.
+    tongue: str = ""
+    tongue_due: bool = true
+    asking: bool = false
+    toast: str = ""
+    toast_ns: u64 = 0
+    offer: Offer = .None
+    offer_name: str = ""
+    offer_at: u64 = 0
+    offer_text: str = ""
+    /// The last save did not work, so the words on the page are only here.
+    unsaved: bool = false
+    /// Where the ink of each note is remembered. Empty remembers nothing.
+    ink_dir: str = ""
+
+    scroll: f32 = 0.0
+    win_w: f32 = 1240.0
+    win_h: f32 = 820.0
+    scale: f32 = 2.0
+    now_ns: u64 = 0
+    /// The time at the last `clock`. Between two calls `now_ns` runs one past it, which marks
+    /// anything started since then as waiting for its real time.
+    clock_ns: u64 = 0
+    wall_ns: i64 = 0
+    dragging: bool = false
+    moved: bool = false
+    drag_y: f32 = 0.0
+    drag_x: f32 = 0.0
+    /// Where the button went down, in the window, and the word or line it picked there.
+    press_x: f32 = 0.0
+    press_y: f32 = 0.0
+    word_from: u64 = 0
+    word_to: u64 = 0
+    goal: Option<f32> = .None
+    composing: str = ""
+    focused: bool = true
+    blink_ns: u64 = 0
+    drop: Option<Drop> = .None
+    /// Ink marks being made now, by slot. A new event takes the oldest slot.
+    gore: [Option<typeo.gore.Event>; 2] = [.None, .None]
+    /// The window can show effects. Without them everything happens at once.
+    gory: bool = false
+    /// The graphics card is still getting ready.
+    waking: bool = false
+    /// Since when the tools have been quiet, because words are being typed. 0 when they are not.
+    quiet_ns: u64 = 0
+    /// When the pointer last brought them back.
+    loud_ns: u64 = 0
+    /// When the pointer last moved over the tools, and whether it has rested long enough for a name.
+    over_ns: u64 = 0
+    hinting: bool = false
+    /// When each toolbar picture was last inked, in the order of `typeo.icon.all`. 0 is dry.
+    inked: [u64; 18] = [0; 18]
+    jobs: Vec<Job> = []
+    want_focus: Option<Spot> = .None
+    quitting: bool = false
+}
+
+pub fn App.new(move type: typeo.lay.Type, move dir: str, move prefs: typeo.shelf.Prefs) -> App {
+    let a = App {
+        shelf: typeo.shelf.Shelf.new(move dir)
+        prefs: move prefs
+        type: move type
+        buf: typeo.edit.Buffer.open("")
+        page: typeo.lay.Page.new(typeo.lay.Shape { width: 0.0, size: 0.0, tidy: true })
+        query: ui.TextField {}, find: ui.TextField {}, swap: ui.TextField {}, quick: ui.TextField {}
+    }
+    a.dark = a.number("dark", 1, 2) == 1
+    a.pen = a.number("pen", 0, typeo.mark.PENS_SHOWN)
+    a.columns = a.number("columns", 2, 3)
+    a.bleed = a.number("bleed", 50, 101).to_f32() / 100.0
+    a.size = a.number("size", 15, 29).to_f32()
+    if a.size < 12.0 { a.size = 12.0 }
+    a.width = a.number("width", 680, 1101).to_f32()
+    if a.width < 420.0 { a.width = 420.0 }
+    a.tidy = a.number("tidy", 1, 2) == 1
+    a.focus = a.number("focus", 0, 2) == 1
+    a.typewriter = a.number("typewriter", 0, 2) == 1
+    a.spelling = a.number("spelling", 1, 2) == 1
+    a.run = a.number("run", 1, 2) == 1
+    let pins = a.prefs.get("pins") ?? ""
+    for p in pins.split("\t") { if !p.is_empty() { a.shelf.pins.push(p.clone()) } }
+    a
+}
+
+/// A whole number from the preferences; anything missing or out of range becomes `normal`.
+priv fn App.number(a: App, key: str, normal: u64, below: u64) -> u64 {
+    let .Some(text) = a.prefs.get(key) else { return normal }
+    let n = std.num.parse_u64(text) ?? normal
+    if n < below { n } else { normal }
+}
+
+/// Copies the current choices into the preferences, ready to be written.
+pub fn App.note_prefs(mut a: App) {
+    a.prefs.set("dark", if a.dark { "1" } else { "0" })
+    a.prefs.set("pen", "${a.pen}")
+    a.prefs.set("columns", "${a.columns}")
+    a.prefs.set("bleed", "${(a.bleed * 100.0 + 0.5).to_u64()}")
+    a.prefs.set("size", "${(a.size + 0.5).to_u64()}")
+    a.prefs.set("width", "${(a.width + 0.5).to_u64()}")
+    a.prefs.set("tidy", if a.tidy { "1" } else { "0" })
+    a.prefs.set("focus", if a.focus { "1" } else { "0" })
+    a.prefs.set("typewriter", if a.typewriter { "1" } else { "0" })
+    a.prefs.set("spelling", if a.spelling { "1" } else { "0" })
+    a.prefs.set("run", if a.run { "1" } else { "0" })
+    a.prefs.set("pins", std.text.join(a.shelf.pins, "\t"))
+    if a.name is .Some(n) { if !a.trashed { a.prefs.set("open", n) } }
+}
+
+pub fn App.dirty(a: App) -> bool { a.name is .Some(_) && !a.trashed && a.buf.rev != a.saved_rev }
+
+pub fn App.say(mut a: App, move text: str) {
+    // Longer messages stay longer: about the time it takes to read them twice.
+    a.toast_ns = a.now_ns + 2_500_000_000 + text.char_count() * 80_000_000
+    a.toast = move text
+    a.offer = .None
+}
+
+/// A message with a button that takes the action back, or solves the problem it names.
+pub fn App.say_with(mut a: App, move text: str, offer: Offer, name: str) {
+    a.say(move text)
+    a.toast_ns = a.now_ns + 9_000_000_000
+    a.offer = offer
+    a.offer_name = name.clone()
+}
+
+/// How many side columns fit. The choice is kept, and comes back when the window is wide enough.
+pub fn App.cols(a: App) -> u64 { if a.columns == 2 && a.win_w < WIDE { 1 } else { a.columns } }
+
+// ---- Measurements ------------------------------------------------------------------------------
+
+pub fn App.side_w(a: App) -> f32 { match a.cols() { 0 => 0.0, 1 => LIST, _ => RAIL + LIST } }
+pub fn App.page_w(a: App) -> f32 { let w = a.win_w - a.side_w(); if w < 200.0 { 200.0 } else { w } }
+pub fn App.page_top(a: App) -> f32 { if a.find_open { TOOLBAR + a.find_h() } else { TOOLBAR } }
+/// A narrow page puts the replace field on a second line.
+pub fn App.find_h(a: App) -> f32 { if a.page_w() < 700.0 { FIND_BAR * 2.0 - 10.0 } else { FIND_BAR } }
+pub fn App.page_h(a: App) -> f32 { let h = a.win_h - a.page_top(); if h < 100.0 { 100.0 } else { h } }
+
+pub fn App.shape(a: App) -> typeo.lay.Shape {
+    let room = a.page_w() - 2.0 * MARGIN
+    let want = if a.width < room { a.width } else { room }
+    // Whole points, so a window drag does not relay the page for every half pixel.
+    typeo.lay.Shape { width: std.f32.floor(want), size: a.size, tidy: a.tidy }
+}
+
+/// Where text starts, from the left edge of the page area.
+pub fn App.text_x(a: App) -> f32 { std.f32.floor((a.page_w() - a.shape().width) * 0.5) }
+
+pub fn App.max_scroll(a: App) -> f32 {
+    let full = a.page.height + TOP_PAD + a.page_h() * 0.55 - a.page_h()
+    if full > 0.0 { full } else { 0.0 }
+}
+
+priv fn App.scroll_to(mut a: App, y: f32) {
+    let top = a.max_scroll()
+    let to = if y < 0.0 { 0.0 } else if y > top { top } else { y }
+    // Whole pixels keep the ink sharp.
+    a.scroll = std.f32.floor(to * a.scale + 0.5) / a.scale
+}
+
+/// Lays the page out again if anything that shapes it has changed.
+pub fn App.relay(mut a: App) {
+    let shape = a.shape()
+    // Marks show only on the line being written, and only while the page has the keyboard.
+    let open = if a.dragging { a.seen_open } else if a.focused { a.buf.caret } else { std.u64.MAX }
+    if a.page.shape == shape && a.seen_rev == a.buf.rev && a.seen_open == open && !a.page.paras.is_empty() { return }
+    a.page.update(a.type, shape, a.buf.text, open)
+    a.seen_rev = a.buf.rev
+    a.seen_open = open
+    a.scroll_to(a.scroll)
+}
+
+/// Scrolls just enough to keep the caret in view, or holds it still in typewriter mode.
+pub fn App.reveal(mut a: App) {
+    a.relay()
+    let s = a.page.spot(a.buf.caret)
+    let y = s.y + TOP_PAD
+    let h = a.page_h()
+    if a.typewriter { a.scroll_to(y + s.h * 0.5 - h * 0.46); return }
+    if y < a.scroll + 12.0 { a.scroll_to(y - 12.0 - s.h) }
+    if y + s.h > a.scroll + h - 56.0 { a.scroll_to(y + s.h - h + 56.0 + s.h) }
+}
+
+/// Puts a note's text on the page.
+pub fn App.load_text(mut a: App, move text: str, caret: u64) {
+    a.buf = typeo.edit.Buffer.open(move text)
+    a.buf.now_ns = a.now_ns
+    a.buf.calm = !a.run
+    a.buf.place(caret, false)
+    a.saved_rev = a.buf.rev
+    a.seen_rev = std.u64.MAX
+    a.scroll = 0.0
+    a.goal = .None
+    a.dragging = false
+    a.composing = ""
+    a.drop = .None
+    a.ask_ns = 0
+    a.tongue_due = true
+    a.hits_rev = std.u64.MAX
+    a.refind()
+    a.reveal()
+}
+
+/// Works out the note list and tags again after the shelf or the search changed.
+pub fn App.relist(mut a: App) {
+    a.list = a.shelf.search(a.pick, a.query.value)
+    a.tags = a.shelf.tags()
+    // The quick list points into the shelf, which may have changed under it.
+    if a.panel is .Quick { let at = a.quick_at; a.quick_find(); if at < a.quick_list.len() { a.quick_at = at } }
+    a.wheel_list(0.0)
+}
+
+pub const NOTE_ROW: f32 = 84.0
+pub const TASK_ROW: f32 = 34.0
+pub const HEAD_ROW: f32 = 38.0
+
+/// A line in the middle column: a note, or in To-dos a note's name and then its open tasks.
+@derive(Copy)
+pub enum Item { Note { at: u64 }, Head { at: u64 }, Task { at: u64, task: u64, tall: bool } }
+
+/// Letters of a to-do that fit on one line of the list.
+pub const TASK_ROOM: u64 = 29
+
+pub fn item_h(i: Item) -> f32 { match i { .Note { .. } => NOTE_ROW, .Head { .. } => HEAD_ROW, .Task { tall, .. } => if tall { TASK_ROW + 18.0 } else { TASK_ROW } } }
+
+pub fn App.items(a: App) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for at in a.list {
+        if !(a.pick is .Todos) { out.push(.Note { at }); continue }
+        out.push(.Head { at })
+        for k in 0..a.shelf.notes[at].tasks.len() { if !a.shelf.notes[at].tasks[k].done { out.push(.Task { at, task: k, tall: a.shelf.notes[at].tasks[k].text.char_count() > TASK_ROOM }) } }
+    }
+    out
+}
+
+pub fn App.wheel_list(mut a: App, dy: f32) {
+    let full: f32 = 24.0
+    for i in a.items() { full += item_h(i) }
+    let most = full - (a.win_h - TOOLBAR - 48.0 - (if a.cols() == 1 { PLACE_BAR } else { 0.0 }))
+    let to = a.list_scroll + dy
+    if to > most { to = most }
+    if to < 0.0 { to = 0.0 }
+    a.list_scroll = to
+}
+
+priv fn App.refind(mut a: App) {
+    if a.hits_rev == a.buf.rev && !a.find_open { return }
+    a.hits = if a.find_open { typeo.edit.find_all(a.buf.text, a.find.value) } else { [] }
+    a.hits_rev = a.buf.rev
+    if a.hit >= a.hits.len() { a.hit = 0 }
+}
+
+/// Chooses the first match at or after `from`, or the first of all.
+priv fn App.pick_hit(mut a: App, from: u64) {
+    a.hit = 0
+    for i in 0..a.hits.len() { if a.hits[i] >= from { a.hit = i; break } }
+}
+
+priv fn App.go_hit(mut a: App) {
+    if a.hits.is_empty() { return }
+    let at = a.hits[a.hit]
+    a.buf.select(at, at + a.find.value.len())
+    a.reveal()
+}
+
+// ---- The page ----------------------------------------------------------------------------------
+
+/// Keys the page handles itself. Everything else goes on to the window's shortcuts.
+pub fn page_takes(key: ui.KeyIn, m: ui.Mods) -> bool {
+    if m.ctrl { return false }
+    match key {
+        .Up | .Down => !(m.cmd && m.opt)
+        .Left | .Right | .Home | .End | .PageUp | .PageDown | .Delete | .Enter | .Tab => true
+        // Shift, command and delete together throw the note away.
+        .Backspace => !(m.cmd && m.shift)
+        .Char { ch } => m.cmd && act_for(ch, m) is .Some(_)
+        _ => false
+    }
+}
+
+/// Command-key shortcuts that change the text.
+pub fn act_for(ch: u32, m: ui.Mods) -> Option<Act> {
+    if m.opt { return .None }
+    if ch >= '1' && ch <= '6' && !m.shift { return .Some(.Block { to: .Heading { level: (ch - '0').to_u64() } }) }
+    if ch == '0' && !m.shift { return .Some(.Block { to: .Body }) }
+    if m.shift {
+        return match ch {
+            'z' => .Some(.Redo)
+            'x' => .Some(.Strike)
+            'l' => .Some(.Block { to: .Bullet })
+            'o' => .Some(.Block { to: .Number })
+            't' => .Some(.Block { to: .Task })
+            'u' => .Some(.Block { to: .Quote })
+            'm' => .Some(.Mark { pen: 99 })
+            'i' => .Some(.Picture)
+            _ => .None
+        }
+    }
+    match ch {
+        'z' => .Some(.Undo)
+        'x' => .Some(.Cut)
+        'c' => .Some(.Copy)
+        'v' => .Some(.Paste)
+        'a' => .Some(.SelectAll)
+        'b' => .Some(.Bold)
+        'i' => .Some(.Italic)
+        'e' => .Some(.Code)
+        'k' => .Some(.Link)
+        ']' => .Some(.Indent)
+        '[' => .Some(.Outdent)
+        ';' => .Some(.NextMiss)
+        _ => .None
+    }
+}
+
+/// Reads the styles at the caret once, for all the tools that ask for them while drawing.
+pub fn App.settle(mut a: App) {
+    let now = (a.page.rev, a.buf.caret, a.buf.start())
+    if a.here_for == .Some(now) { return }
+    let (kind, flags) = a.read_here()
+    a.here_kind = kind
+    a.here_flags = flags
+    a.here_for = .Some(now)
+}
+
+/// The kind of line the caret is on, and the styles at the caret.
+pub fn App.style_here(a: App) -> (typeo.mark.Kind, u32) {
+    if a.name is .Some(_) && a.here_for == .Some((a.page.rev, a.buf.caret, a.buf.start())) { (a.here_kind, a.here_flags) } else { a.read_here() }
+}
+
+/// How many words are selected, or are in the whole note when none are.
+pub fn App.words(a: App) -> u64 {
+    if a.buf.anchor != a.buf.caret { a.page.words_in(a.buf.start(), a.buf.end()) } else { a.page.words }
+}
+
+/// The first match that ends after byte `at`.
+pub fn App.hit_after(a: App, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = a.hits.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if a.hits[mid] + a.find.value.len() <= at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn App.read_here(a: App) -> (typeo.mark.Kind, u32) {
+    let i = a.page.para_at(a.buf.caret)
+    if a.name is .None || i >= a.page.paras.len() { return (.Body, 0) }
+    let q: view typeo.lay.Para = a.page.paras[i]
+    let at = if a.buf.start() > q.at { a.buf.start() - q.at } else { 0 }
+    let flags: u32 = 0
+    for sp in typeo.mark.read(q.text, q.in_code).spans { if at >= sp.from && at < sp.to { flags = sp.flags } }
+    // A heading is bold and a quote is slanted by nature. Nobody pressed a button for it.
+    match q.kind { .Heading { .. } => flags = flags & (typeo.mark.BOLD ^ 0xFFFFFFFF), .Quote => flags = flags & (typeo.mark.ITALIC ^ 0xFFFFFFFF), _ => {} }
+    (q.kind, flags)
+}
+
+pub fn App.locked(mut a: App) -> bool {
+    if a.name is .None { return true }
+    if a.trashed { a.say_with("Restore this note to edit it.", .Restore, ""); return true }
+    false
+}
+
+/// Call after any change to the text.
+priv fn App.edited(mut a: App) {
+    a.over_ns = 0
+    a.hinting = false
+    a.edited_ns = a.now_ns
+    a.goal = .None
+    a.blink_ns = a.now_ns
+    a.ask_ns = 0
+    a.buf.typed_at = a.buf.caret
+    a.refind()
+    a.reveal()
+}
+
+priv fn App.in_code(a: App) -> bool {
+    let i = a.page.para_at(a.buf.caret)
+    i < a.page.paras.len() && (a.page.paras[i].in_code || a.page.paras[i].kind is .Fence)
+}
+
+pub fn App.act(mut a: App, act: Act) {
+    match act {
+        .Copy => { if a.buf.anchor != a.buf.caret { a.jobs.push(.Copy { text: a.buf.selected() }) }; return }
+        .SelectAll => { a.buf.select(0, a.buf.text.len()); return }
+        .NextMiss => { a.jobs.push(.NextMiss); return }
+        _ => {}
+    }
+    if a.locked() { return }
+    match act {
+        .Bold => a.buf.toggle_wrap("**", "")
+        .Italic => a.buf.toggle_wrap("*", "")
+        .Strike => a.buf.toggle_wrap("~~", "")
+        .Code => a.buf.toggle_wrap("`", "")
+        .Mark { pen } => {
+            if pen < typeo.mark.PENS_SHOWN { a.pen = pen }
+            a.buf.toggle_wrap("==", typeo.mark.pen_emoji(a.pen))
+        }
+        .Link => a.buf.insert_link()
+        .Block { to } => a.buf.set_block(to)
+        .Undo => { if !a.buf.can_undo() { a.say("Nothing to undo.") }; a.buf.undo_last() }
+        .Redo => { if !a.buf.can_redo() { a.say("Nothing to redo.") }; a.buf.redo_last() }
+        .Cut => {
+            if a.buf.anchor == a.buf.caret { return }
+            a.jobs.push(.Copy { text: a.buf.selected() })
+            a.buf.delete_back(.Char)
+        }
+        .Paste => { a.jobs.push(.Paste); return }
+        .Picture => { a.jobs.push(.AddPictures); return }
+        .Indent => a.buf.indent(true)
+        .Outdent => a.buf.indent(false)
+        .LineUp => a.buf.move_lines(false)
+        .LineDown => a.buf.move_lines(true)
+        .Tick => { if !a.buf.toggle_task(a.buf.caret) { a.buf.set_block(.Task) } }
+        _ => {}
+    }
+    a.edited()
+    if act is .Tick { a.splash(a.buf.caret) }
+    // The wet stroke is red ink, so only the red pen leaves one.
+    if act is .Mark { pen: 0 } { a.stroke() }
+}
+
+/// Puts pictures on lines of their own, after the line the caret is on, and leaves the caret below them.
+pub fn App.add_pictures(mut a: App, urls: Vec<str>) {
+    if urls.is_empty() || a.locked() { return }
+    let from = typeo.edit.line_start(a.buf.text, a.buf.end())
+    let to = typeo.edit.line_end(a.buf.text, a.buf.end())
+    let blank = a.buf.text[from..to].trim().is_empty()
+    let words: str = if blank { "" } else { "\n" }
+    for url in urls { words.push("![]($url)\n") }
+    a.buf.begin()
+    a.buf.replace(if blank { from } else { to }, to, words)
+    a.edited()
+}
+
+/// Lays the page out again once the sizes of its pictures are known, and keeps the caret in sight.
+pub fn App.pictures_changed(mut a: App) {
+    a.seen_rev = std.u64.MAX
+    a.touched = true
+    let was = a.scroll
+    a.relay()
+    a.scroll_to(was)
+    if a.focused && !a.dragging { a.reveal() }
+}
+
+/// The address of the picture at a point on the page.
+priv fn App.picture_at(a: App, x: f32, y: f32) -> Option<str> {
+    for q in a.page.paras { for p in q.pics { if x >= p.x && x <= p.x + p.w && y >= q.y + p.y && y <= q.y + p.y + p.h { return .Some(p.url.clone()) } } }
+    .None
+}
+
+/// Paste arrives here once the clipboard has been read.
+pub fn App.pasted(mut a: App, text: str) {
+    if a.locked() { return }
+    a.buf.paste(text)
+    a.edited()
+}
+
+priv fn App.key(mut a: App, key: ui.KeyIn, m: ui.Mods) {
+    let at = a.buf.caret
+    let text_len = a.buf.text.len()
+    let sel = a.buf.anchor != a.buf.caret && !m.shift
+    let keep_goal = false
+    let to: Option<u64> = match key {
+        .Left => {
+            if m.cmd { let (s, _) = a.page.row_ends(at); .Some(s) }
+            else if m.opt { .Some(typeo.edit.word_before(a.buf.text, at)) }
+            else if sel { .Some(a.buf.start()) }
+            else { .Some(a.skip_hidden(typeo.edit.before(a.buf.text, at), false)) }
+        }
+        .Right => {
+            if m.cmd { let (_, e) = a.page.row_ends(at); .Some(e) }
+            else if m.opt { .Some(typeo.edit.word_after(a.buf.text, at)) }
+            else if sel { .Some(a.buf.end()) }
+            else { .Some(a.skip_hidden(typeo.edit.after(a.buf.text, at), true)) }
+        }
+        .Up | .Down => {
+            let down = key == .Down
+            if m.opt && !m.shift { a.act(if down { .LineDown } else { .LineUp }); return }
+            if m.cmd { .Some(if down { text_len } else { 0 }) } else {
+                let x = a.goal ?? a.page.spot(at).x
+                a.goal = .Some(x)
+                keep_goal = true
+                .Some(a.page.vertical(at, x, down) ?? (if down { text_len } else { 0 }))
+            }
+        }
+        .PageUp | .PageDown => {
+            let s = a.page.spot(at)
+            let y = if key == .PageDown { s.y + a.page_h() * 0.9 } else { s.y - a.page_h() * 0.9 }
+            .Some(a.page.hit(s.x, y))
+        }
+        .Home => { let (s, _) = a.page.row_ends(at); .Some(s) }
+        .End => { let (_, e) = a.page.row_ends(at); .Some(e) }
+        _ => .None
+    }
+    if to is .Some(place) {
+        a.buf.place(place, m.shift)
+        let goal = a.goal
+        a.blink_ns = a.now_ns
+        a.reveal()
+        a.goal = if keep_goal { goal } else { .None }
+        return
+    }
+    if key is .Char { ch } { if act_for(ch, m) is .Some(act) { a.act(act) }; return }
+    if a.locked() { return }
+    if key == .Backspace && !m.cmd && !m.opt && a.drop_marker() { a.edited(); return }
+    let reach: typeo.edit.Reach = if m.cmd { .Line } else if m.opt { .Word } else { .Char }
+    match key {
+        .Backspace => a.buf.delete_back(reach)
+        .Delete => a.buf.delete_ahead(reach)
+        .Enter => { if m.cmd { a.act(.Tick); return }; if m.shift { a.buf.type_text("\n") } else { a.buf.newline(a.in_code()) } }
+        .Tab => a.buf.indent(!m.shift)
+        _ => return
+    }
+    a.edited()
+}
+
+/// Backspace before the first letter of a list item, heading or quote takes its whole mark off, not one
+/// hidden letter of it.
+priv fn App.drop_marker(mut a: App) -> bool {
+    let i = a.page.para_at(a.buf.caret)
+    if a.buf.anchor != a.buf.caret || i >= a.page.paras.len() { return false }
+    let q: view typeo.lay.Para = a.page.paras[i]
+    if !typeo.lay.unseen(q.kind, a.tidy) || a.buf.caret != q.at + q.body { return false }
+    let from = q.at + q.indent
+    let to = q.at + q.body
+    a.buf.begin()
+    a.buf.replace(from, to, "")
+    true
+}
+
+/// Stretches the selection to the pointer, by whole words or lines after a double or triple click.
+priv fn App.drag_to(mut a: App) {
+    let at = a.page.hit(a.drag_x - a.text_x(), a.drag_y + a.scroll - TOP_PAD)
+    let from = a.word_from
+    let to = a.word_to
+    if from == to { a.buf.place(at, true) } else if at < from { a.buf.select(to, at) } else { a.buf.select(from, if at > to { at } else { to }) }
+}
+
+/// Steps over a mark that is not shown as typed, so the caret never seems stuck.
+priv fn App.skip_hidden(a: App, at: u64, right: bool) -> u64 {
+    let i = a.page.para_at(at)
+    if i >= a.page.paras.len() { return at }
+    let q: view typeo.lay.Para = a.page.paras[i]
+    if !typeo.lay.unseen(q.kind, a.tidy) || at < q.at || at - q.at >= q.body { return at }
+    if right { q.at + q.body } else if q.at > 0 { q.at - 1 } else { q.at + q.body }
+}
+
+/// Whether a click landed on a checkbox, and which byte its line starts at.
+priv fn App.box_at(a: App, x: f32, y: f32) -> Option<u64> {
+    for q in a.page.paras {
+        if y < q.y || y > q.y + q.h { continue }
+        if !(q.kind is .Task { .. }) { continue }
+        let (bx, by, side) = typeo.page.check_box(q, q.rows[0].size)
+        let top = q.y + q.rows[0].y + by
+        if x >= bx - 6.0 && x <= bx + side + 6.0 && y >= top - 6.0 && y <= top + side + 6.0 { return .Some(q.at) }
+    }
+    .None
+}
+
+/// The misspelled word the caret stands in or against, if nothing is selected.
+priv fn App.miss_here(a: App) -> Option<(u64, u64)> {
+    let i = a.page.para_at(a.buf.caret)
+    if a.buf.anchor != a.buf.caret || i >= a.page.paras.len() || a.trashed { return .None }
+    let q: view typeo.lay.Para = a.page.paras[i]
+    for m in q.bad { if a.buf.caret >= q.at + m.from && a.buf.caret <= q.at + m.to { return .Some((q.at + m.from, q.at + m.to)) } }
+    .None
+}
+
+/// Opens the panel of a misspelled word. `first` puts the first guess under the Return key.
+pub fn App.show_word(mut a: App, from: u64, to: u64, move guesses: Vec<str>, first: bool) {
+    a.ask_ns = 0
+    a.reveal()
+    a.word = Word { from, to, pick: if first && !guesses.is_empty() { 0 } else { std.u64.MAX }, guesses: move guesses }
+    a.panel = .Word
+}
+
+/// The arrow and Return keys in the panel of a misspelled word. Says whether the key was for it.
+priv fn App.word_key(mut a: App, key: ui.KeyIn, m: ui.Mods) -> bool {
+    if m.cmd || m.opt || m.shift { return false }
+    let last = a.word.guesses.len()
+    let at = a.word.pick
+    match key {
+        .Down => { a.word.pick = if at > last { 0 } else if at < last { at + 1 } else { last }; true }
+        .Up => { a.word.pick = if at > last { last } else if at > 0 { at - 1 } else { 0 }; true }
+        .Enter => { if at > last { return false }; a.take_word(at); true }
+        _ => false
+    }
+}
+
+priv fn App.take_word(mut a: App, i: u64) {
+    a.panel = .None
+    a.want_focus = .Some(.Page)
+    if a.locked() || a.word.to > a.buf.text.len() { return }
+    if i < a.word.guesses.len() {
+        let word = a.word.guesses[i].clone()
+        a.buf.begin()
+        a.buf.replace(a.word.from, a.word.to, word)
+        a.edited()
+    } else { a.jobs.push(.Learn { word: a.buf.text[a.word.from..a.word.to].clone() }) }
+}
+
+priv fn App.page_in(mut a: App, move e: PageIn) {
+    match move e {
+        .Press { x, y, clicks, shift, cmd } => {
+            a.panel = .None
+            a.ask_ns = 0
+            a.buf.typed_at = std.u64.MAX
+            let px = x - a.text_x()
+            let py = y + a.scroll - TOP_PAD
+            a.moved = false
+            if a.name is .None { return }
+            if a.box_at(px, py) is .Some(at) {
+                if !a.locked() && a.buf.toggle_task(at) { a.edited_ns = a.now_ns; a.refind(); a.relay(); a.splash(at) }
+                return
+            }
+            let at = a.page.hit(px, py)
+            if cmd {
+                if a.picture_at(px, py) is .Some(url) { a.jobs.push(.Url { url }); return }
+                let i = a.page.para_at(at)
+                let q: view typeo.lay.Para = a.page.paras[i]
+                if typeo.mark.link_at(q.text, at - q.at) is .Some(url) { a.jobs.push(.Url { url }); return }
+            }
+            a.dragging = true
+            a.drag_y = y
+            a.drag_x = x
+            a.press_x = x
+            a.press_y = y
+            if clicks == 2 { a.buf.select_word(at) } else if clicks >= 3 { a.buf.select_line(at) } else { a.buf.place(at, shift) }
+            a.word_from = if clicks >= 2 { a.buf.start() } else { 0 }
+            a.word_to = if clicks >= 2 { a.buf.end() } else { 0 }
+            if clicks != 1 || shift { a.drop = .None }
+            a.goal = .None
+            a.blink_ns = a.now_ns
+            if clicks == 1 && !shift { a.drop = .Some(Drop { x, y: y + a.scroll, born_ns: a.now_ns, grown_ns: 0, held: true }) }
+        }
+        .Drag { x, y } => {
+            if !a.dragging { return }
+            // A hand that shakes a little during a click has not started to drag.
+            let far = a.moved || (a.press_x - x).abs() + (a.press_y - y).abs() > 4.0
+            if far {
+                if a.drop is .Some(d) { if d.held { a.drop = .None } }
+                a.moved = true
+            }
+            if !a.moved { return }
+            a.drag_y = y
+            a.drag_x = x
+            if y < 0.0 { a.scroll_to(a.scroll + y * 0.4) }
+            if y > a.page_h() { a.scroll_to(a.scroll + (y - a.page_h()) * 0.4) }
+            a.drag_to()
+        }
+        .Lift => {
+            a.dragging = false
+            if a.drop is .Some(d) {
+                let long = a.now_ns > d.born_ns + BLOT_AFTER_NS
+                a.drop = if d.held && long { .Some(Drop { held: false, grown_ns: a.now_ns, ..d }) } else { .None }
+            }
+            a.relay()
+            // Whether a misspelled word was clicked is seen when the time is up: the line may be checked again until then.
+            if !a.moved && a.word_from == a.word_to && a.spelling { a.ask_ns = a.now_ns }
+        }
+        .Wheel { dy } => { if a.panel is .Word { a.panel = .None }; a.scroll_to(a.scroll + dy) }
+        .Key { key, mods } => {
+            if a.panel is .Word && a.word_key(key, mods) { return }
+            a.panel = .None; a.key(key, mods)
+        }
+        .Text { text } => {
+            a.composing = ""
+            a.panel = .None
+            let clean: str = ""
+            for ch in text.chars() { if ch >= 32 && ch != 127 && !(ch >= 0xF700 && ch <= 0xF8FF) { clean.push_char(ch) } }
+            if clean.is_empty() || a.locked() { return }
+            a.buf.type_text(clean)
+            a.edited()
+            if a.quiet_ns == 0 { a.quiet_ns = a.now_ns }
+        }
+        .Compose { text } => a.composing = move text
+        .Focus { on } => { a.focused = on; a.blink_ns = a.now_ns; if !on { a.composing = ""; a.dragging = false } }
+    }
+}
+
+// ---- Blots ---------------------------------------------------------------------------------------
+
+pub const BLOT_AFTER_NS: u64 = 450_000_000
+priv const BLOT_GROW_NS: u64 = 3_000_000_000
+priv const BLOT_STAY_NS: u64 = 5_000_000_000
+/// How long a blot takes to dry away, at the end of its stay.
+priv const DRY_NS: u64 = 1_000_000_000
+
+/// How big the blot under the pen is, from 0 to 1, or none.
+pub fn App.blot_size(a: App) -> Option<f32> {
+    let .Some(g) = a.blot_grown() else { return .None }
+    .Some(std.f32.floor(g * 24.0) / 24.0)
+}
+
+priv fn App.blot_grown(a: App) -> Option<f32> {
+    let .Some(d) = a.drop else { return .None }
+    let until = if d.held { a.now_ns } else { d.grown_ns }
+    if until <= d.born_ns + BLOT_AFTER_NS { return .None }
+    let t = (until - d.born_ns - BLOT_AFTER_NS).to_f32() / BLOT_GROW_NS.to_f32()
+    .Some(if t > 1.0 { 1.0 } else { std.f32.sqrt(t) })
+}
+
+pub fn App.blot_fade(a: App) -> f32 {
+    let .Some(d) = a.drop else { return 0.0 }
+    if d.held || a.now_ns < d.grown_ns { return 1.0 }
+    let t = (a.now_ns - d.grown_ns).to_f32() / BLOT_STAY_NS.to_f32()
+    if t < 0.6 { 1.0 } else if t > 1.0 { 0.0 } else { (1.0 - t) / 0.4 }
+}
+
+/// Starts an ink mark somewhere on the window. It does nothing when movement is off.
+pub fn App.bleed_at(mut a: App, kind: typeo.gore.Kind, x: f32, y: f32, power: f32) {
+    if !a.gory || !a.run { return }
+    let slot: u64 = 0
+    for i in 0..2u64 {
+        let .Some(e) = a.gore[i] else { slot = i; break }
+        if a.gore[slot] is .Some(s) { if e.born_ns < s.born_ns { slot = i } }
+    }
+    let seed = ((a.now_ns / 1_000_000) % 997).to_f32() / 997.0
+    a.gore[slot] = .Some(typeo.gore.Event { kind, x, y, born_ns: a.now_ns, power, seed })
+}
+
+/// Everything the window has to draw in blood now: two events, and the blot under the pen.
+pub fn App.bleeding(a: App) -> [Option<typeo.gore.Event>; 3] {
+    let out: [Option<typeo.gore.Event>; 3] = [a.gore[0], a.gore[1], .None]
+    let .Some(d) = a.drop else { return out }
+    if !a.gory { return out }
+    let .Some(grown) = a.blot_grown() else { return out }
+    let life = typeo.gore.life_ns(.Blot)
+    let wet = life - DRY_NS
+    let old = if !d.held && a.now_ns > d.grown_ns + BLOT_STAY_NS - DRY_NS { wet + a.now_ns - (d.grown_ns + BLOT_STAY_NS - DRY_NS) } else { a.now_ns - d.born_ns - BLOT_AFTER_NS }
+    if a.now_ns < d.grown_ns + BLOT_STAY_NS - DRY_NS || d.held { if old > wet { old = wet } }
+    if old >= life { return out }
+    let seed = ((d.born_ns / 1_000_000) % 997).to_f32() / 997.0
+    out[2] = .Some(typeo.gore.Event { kind: .Blot, x: a.side_w() + d.x, y: a.page_top() + d.y - a.scroll, born_ns: a.now_ns - old, power: grown, seed })
+    out
+}
+
+/// Where a place in the text is on the window.
+priv fn App.on_window(a: App, x: f32, y: f32) -> (f32, f32) { (a.side_w() + a.text_x() + x, a.page_top() + y + TOP_PAD - a.scroll) }
+
+/// Splashes the box of the to-do that starts at `at`, if it has just been ticked.
+priv fn App.splash(mut a: App, at: u64) {
+    let i = a.page.para_at(at)
+    if i >= a.page.paras.len() { return }
+    if !(a.page.paras[i].kind is .Task { done: true, .. }) { return }
+    let (bx, by, side) = typeo.page.check_box(a.page.paras[i], a.page.paras[i].rows[0].size)
+    let (x, y) = a.on_window(bx + side * 0.5, a.page.paras[i].y + a.page.paras[i].rows[0].y + by + side * 0.5)
+    a.bleed_at(.Tick, x, y, 1.0)
+}
+
+/// Runs a wet stroke along the words that have just been highlighted.
+priv fn App.stroke(mut a: App) {
+    if a.buf.start() == a.buf.end() { return }
+    // Taking a highlighter off leaves nothing wet.
+    let (_, flags) = a.style_here()
+    if flags & typeo.mark.PEN == 0 { return }
+    let from = a.page.spot(a.buf.start())
+    let to = a.page.spot(a.buf.end())
+    let end = if to.y > from.y + 2.0 || to.x < from.x { a.shape().width } else { to.x }
+    if end < from.x + 8.0 { return }
+    let (x, y) = a.on_window(from.x, from.y + from.h * 0.5)
+    a.bleed_at(.Mark, x, y, end - from.x)
+}
+
+/// The height on the window of a to-do's row in the list, if it is shown.
+priv fn App.row_of(a: App, name: str, at: u64) -> Option<f32> {
+    let y = TOOLBAR + 1.0 - a.list_scroll + (if a.cols() == 1 { PLACE_BAR } else { 0.0 })
+    for i in a.items() {
+        if i is .Task { at: note, task, .. } {
+            let n: view typeo.shelf.Note = a.shelf.notes[note]
+            if n.name == name && n.tasks[task].at == at { return if y > TOOLBAR - TASK_ROW { .Some(y + TASK_ROW * 0.5) } else { .None } }
+        }
+        y += item_h(i)
+    }
+    .None
+}
+
+/// Brings the tools back to full strength.
+priv fn App.speak_up(mut a: App) { if a.quiet_ns != 0 { a.quiet_ns = 0; a.loud_ns = a.now_ns } }
+
+const HUSH_NS: u64 = 260_000_000
+const HINT_NS: u64 = 400_000_000
+const HUSHED: f32 = 0.28
+
+/// How strong the tools are drawn. They step back while words are typed.
+pub fn App.tools_seen(a: App) -> f32 {
+    if a.quiet_ns != 0 {
+        if !a.run { return HUSHED }
+        let t = (if a.now_ns > a.quiet_ns { a.now_ns - a.quiet_ns } else { 0 }).to_f32() / HUSH_NS.to_f32()
+        return if t >= 1.0 { HUSHED } else { 1.0 - (1.0 - HUSHED) * t * (2.0 - t) }
+    }
+    let t = (if a.now_ns > a.loud_ns { a.now_ns - a.loud_ns } else { 0 }).to_f32() / (HUSH_NS / 2).to_f32()
+    if a.loud_ns == 0 || t >= 1.0 || !a.run { 1.0 } else { HUSHED + (1.0 - HUSHED) * t * (2.0 - t) }
+}
+
+/// Whether anything on the page is still moving, so frames keep coming only while they must.
+pub fn App.wet(a: App) -> bool {
+    for f in a.buf.fresh { if typeo.page.still_wet(f, a.now_ns) { return true } }
+    a.moving()
+}
+
+/// Whether anything but the ink of the words changes at every frame.
+pub fn App.moving(a: App) -> bool {
+    if a.waking || a.ask_ns != 0 { return true }
+    if a.drop is .Some(d) {
+        // A blot that has stopped growing lies still until it starts to dry.
+        if !a.gory || a.now_ns < d.born_ns + BLOT_AFTER_NS + BLOT_GROW_NS || (!d.held && a.blot_fade() < 1.0) { return true }
+    }
+    for e in a.gore { if e is .Some(_) { return true } }
+    if a.run && a.quiet_ns != 0 && a.now_ns < a.quiet_ns + HUSH_NS + 20_000_000 { return true }
+    if a.run && a.loud_ns != 0 && a.now_ns < a.loud_ns + HUSH_NS { return true }
+    if a.over_ns != 0 && !a.hinting { return true }
+    for i in typeo.icon.all() { if a.icon_step(i) > 0 { return true } }
+    false
+}
+
+/// Lays fresh ink on a tool's picture, unless movement is off.
+pub fn App.ink_icon(mut a: App, i: typeo.icon.Icon) { if a.run { a.inked[typeo.icon.slot(i)] = a.now_ns } }
+
+/// How far a tool's picture has dried: 1 when it has just been inked, 0 when it is dry.
+pub fn App.icon_step(a: App, i: typeo.icon.Icon) -> u64 { if a.run { typeo.icon.step(a.inked[typeo.icon.slot(i)], a.now_ns) } else { 0 } }
+
+priv const BLINK_NS: u64 = 530_000_000
+
+/// Whether the caret shows, or is in the dark half of its blink.
+pub fn App.caret_lit(a: App) -> bool { ((a.now_ns - (if a.blink_ns < a.now_ns { a.blink_ns } else { a.now_ns })) / BLINK_NS) % 2 == 0 }
+
+/// When the caret next comes or goes.
+pub fn App.next_blink(a: App) -> u64 {
+    let from = if a.blink_ns < a.now_ns { a.blink_ns } else { a.now_ns }
+    from + ((a.now_ns - from) / BLINK_NS + 1) * BLINK_NS
+}
+
+/// When ink on the page next runs a step, or none if all of it is dry.
+pub fn App.next_run(a: App) -> Option<u64> {
+    let soon: Option<u64> = .None
+    for f in a.buf.fresh { if typeo.page.next_step(f, a.now_ns) is .Some(at) { if at < (soon ?? std.u64.MAX) { soon = .Some(at) } } }
+    soon
+}
+
+/// Tells the app the time. Ink laid since the last call is stamped with the real time.
+pub fn App.clock(mut a: App, now_ns: u64, wall_ns: i64) {
+    let old = a.clock_ns + 1
+    // A message from before the first frame starts its time now.
+    if a.clock_ns == 0 && !a.toast.is_empty() { a.toast_ns += now_ns }
+    a.clock_ns = now_ns
+    a.buf.calm = !a.run
+    if !a.run { a.buf.fresh.clear(); a.buf.heat = 0.0; a.drop = .None; a.gore = [.None, .None] }
+    for i in 0..2u64 {
+        if a.gore[i] is .Some(e) {
+            if e.born_ns == old { a.gore[i] = .Some(typeo.gore.Event { born_ns: now_ns, ..e }) } else if now_ns >= e.born_ns + typeo.gore.life_ns(e.kind) { a.gore[i] = .None }
+        }
+    }
+    for i in 0..a.buf.fresh.len() { if a.buf.fresh[i].born_ns == old { a.buf.fresh[i].born_ns = now_ns } }
+    for i in 0..a.inked.len() { if a.inked[i] == old { a.inked[i] = now_ns } }
+    a.now_ns = now_ns
+    a.buf.now_ns = now_ns
+    a.wall_ns = wall_ns
+    if a.edited_ns == old { a.edited_ns = now_ns }
+    if a.blink_ns == old { a.blink_ns = now_ns }
+    if a.drop is .Some(d) {
+        if d.born_ns == old { a.drop = .Some(Drop { born_ns: now_ns, ..d }) } else if !d.held && d.grown_ns == old { a.drop = .Some(Drop { grown_ns: now_ns, ..d }) }
+        if !d.held && now_ns > d.grown_ns + BLOT_STAY_NS && d.grown_ns != old { a.drop = .None }
+    }
+    if a.quiet_ns == old { a.quiet_ns = now_ns }
+    if a.loud_ns == old { a.loud_ns = now_ns }
+    if a.over_ns == old { a.over_ns = now_ns }
+    if a.ask_ns == old { a.ask_ns = now_ns }
+    if a.ask_ns != 0 && now_ns >= a.ask_ns + ASK_NS {
+        a.ask_ns = 0
+        if a.panel is .None { if a.miss_here() is .Some(m) { let (from, to) = m; a.jobs.push(.Suggest { from, to }) } }
+    }
+    if a.over_ns != 0 && now_ns >= a.over_ns + HINT_NS { a.hinting = true }
+    if !a.toast.is_empty() && now_ns > a.toast_ns { a.toast = ""; a.offer = .None }
+    let kept: Vec<typeo.edit.Fresh> = []
+    for f in a.buf.fresh { if typeo.page.still_wet(f, now_ns) { kept.push(f) } }
+    a.buf.fresh = move kept
+}
+
+// ---- Messages ------------------------------------------------------------------------------------
+
+priv fn App.quick_find(mut a: App) {
+    a.quick_list = a.shelf.search(.All, a.quick.value)
+    if a.quick_list.len() > 8 { a.quick_list.truncate(8) }
+    a.quick_at = 0
+}
+
+pub fn App.show(mut a: App, panel: Panel) {
+    a.panel = if a.panel == panel { .None } else { panel }
+    if a.panel is .Quick { a.quick.set(""); a.quick_find(); a.want_focus = .Some(.Quick) }
+    if a.panel is .None { a.want_focus = .Some(.Page) }
+}
+
+pub fn App.update(mut a: App, move msg: Msg) {
+    a.now_ns = a.clock_ns + 1
+    a.buf.now_ns = a.now_ns
+    if !(msg is .Page { .. } | .Beat | .Tick | .Stir { .. }) { a.speak_up(); a.over_ns = 0; a.hinting = false }
+    if typeo.icon.used(msg) is .Some(i) { a.ink_icon(i) }
+    if !(msg is .Beat | .Tick) { a.touched = true }
+    match move msg {
+        .Page { at } => a.page_in(move at)
+        .TakeWord { i } => a.take_word(i)
+        .Do { act } => { a.panel = .None; a.act(act); a.want_focus = .Some(.Page) }
+        .Show { panel } => a.show(panel)
+        // The panel of places closes once one is chosen.
+        .Choose { pick } => { a.panel = .None; a.pick = move pick; a.list_scroll = 0.0; a.relist(); a.jobs.push(.MatchList) }
+        .Stir { tools } => {
+            a.speak_up()
+            if !tools { a.over_ns = 0; a.hinting = false } else if !a.hinting { a.over_ns = a.now_ns }
+        }
+        .SearchAll => { a.pick = .All; a.list_scroll = 0.0; a.relist() }
+        .Open { name, trashed } => { a.panel = .None; a.jobs.push(.Open { name: move name, trashed, at: .None }); a.want_focus = .Some(.Page) }
+        .OpenAt { name, at } => { a.jobs.push(.Open { name: move name, trashed: false, at: .Some(at) }); a.want_focus = .Some(.Page) }
+        .TickTask { name, at, text } => {
+            if a.row_of(name, at) is .Some(y) { a.bleed_at(.Tick, a.side_w() - LIST + 23.0, y, 1.0) }
+            a.say_with("Done: ${typeo.desk.clip_text(text, 32)}", .Untick, name)
+            a.offer_at = at
+            a.offer_text = text.clone()
+            a.jobs.push(.TickTask { name: move name, at, text: move text })
+        }
+        .TakeOffer => {
+            match a.offer {
+                .PutBack => a.jobs.push(.PutBack { name: a.offer_name.clone() })
+                .Restore => a.jobs.push(.Trash { on: false })
+                .Untick => a.jobs.push(.TickTask { name: a.offer_name.clone(), at: a.offer_at, text: a.offer_text.clone() })
+                .None => {}
+            }
+            a.toast = ""
+            a.offer = .None
+            a.want_focus = .Some(.Page)
+        }
+        .Step { down } => {
+            if a.list.is_empty() { return }
+            let to: u64 = 0
+            for i in 0..a.list.len() {
+                let n: view typeo.shelf.Note = a.shelf.notes[a.list[i]]
+                if n.trashed != a.trashed || a.name != .Some(n.name.clone()) { continue }
+                to = if down { if i + 1 < a.list.len() { i + 1 } else { i } } else if i > 0 { i - 1 } else { 0 }
+            }
+            let n: view typeo.shelf.Note = a.shelf.notes[a.list[to]]
+            a.jobs.push(.Open { name: n.name.clone(), trashed: n.trashed, at: .None })
+            if !(a.pick is .Todos) {
+                // Keep the open note in sight in the list.
+                let y = to.to_f32() * NOTE_ROW
+                let room = a.win_h - TOOLBAR - NOTE_ROW - 48.0
+                if y < a.list_scroll { a.wheel_list(y - a.list_scroll) } else if y > a.list_scroll + room { a.wheel_list(y - a.list_scroll - room) }
+            }
+        }
+        .Nudge { which, up } => {
+            let by: f32 = if up { 1.0 } else { 0.0 - 1.0 }
+            let t = match which { .Bleed => a.bleed + by / 20.0, .Size => (a.size - 12.0 + by) / 16.0, .Width => (a.width - 460.0 + by * 10.0) / 540.0 }
+            a.update(.Slide { which, to: t })
+        }
+        .ListWheel { dy } => a.wheel_list(dy)
+        .Search { change } => { let _ = a.query.apply_change(change); a.list_scroll = 0.0; a.relist() }
+        .ClearSearch => { a.query.set(""); a.relist() }
+        // The list has to be there before it can take the keyboard.
+        .FocusSearch => { if a.columns == 0 { a.columns = 1 }; a.want_focus = .Some(.Search) }
+        .Quick { change } => { let _ = a.quick.apply_change(change); a.quick_find() }
+        .QuickMove { down } => {
+            let n = a.quick_list.len()
+            if n > 0 { a.quick_at = if down { (a.quick_at + 1) % n } else { (a.quick_at + n - 1) % n } }
+        }
+        .QuickPick => {
+            if a.quick_at < a.quick_list.len() {
+                let name = a.shelf.notes[a.quick_list[a.quick_at]].name.clone()
+                a.jobs.push(.Open { name: move name, trashed: false, at: .None })
+            }
+            a.panel = .None
+            a.want_focus = .Some(.Page)
+        }
+        .OpenFind => {
+            a.find_open = true
+            let words = a.buf.selected()
+            if !words.is_empty() && !words.contains("\n") { a.find.set(words) }
+            a.find.select_all()
+            a.hits_rev = std.u64.MAX
+            a.refind()
+            a.pick_hit(a.buf.start())
+            a.want_focus = .Some(.Find)
+        }
+        .CloseFind => { a.find_open = false; a.hits.clear(); a.want_focus = .Some(.Page) }
+        .Find { change } => {
+            let was = a.find.value.clone()
+            let _ = a.find.apply_change(change)
+            if a.find.value == was { return }
+            a.refind()
+            // Start from the match nearest the caret, not from the top of the note.
+            a.pick_hit(a.buf.start())
+            a.go_hit()
+        }
+        .Swap { change } => { let _ = a.swap.apply_change(change) }
+        .FindStep { back } => {
+            let n = a.hits.len()
+            if n == 0 { return }
+            // Steps start from the caret, which may have moved since the last one.
+            if back { a.pick_hit(a.buf.start()); a.hit = if a.hits[a.hit] >= a.buf.start() { (a.hit + n - 1) % n } else { n - 1 } } else { a.pick_hit(a.buf.end()) }
+            a.go_hit()
+        }
+        .ReplaceOne => {
+            if a.locked() { return }
+            if a.hits.is_empty() { a.say("No matches to replace."); return }
+            let at = a.hits[a.hit]
+            a.buf.begin()
+            a.buf.replace(at, at + a.find.value.len(), a.swap.value)
+            let after = a.buf.caret
+            a.edited()
+            // Go on after the new words, which may hold the old ones.
+            a.pick_hit(after)
+            a.go_hit()
+        }
+        .ReplaceAll => {
+            if a.locked() { return }
+            let n = a.buf.replace_all(a.find.value, a.swap.value)
+            a.edited()
+            a.say(if n == 0 { "No matches to replace." } else if n == 1 { "Replaced 1 match." } else { "Replaced $n matches." })
+        }
+        .Slide { which, to } => {
+            let t = if to < 0.0 { 0.0 } else if to > 1.0 { 1.0 } else { to }
+            match which {
+                .Bleed => a.bleed = std.f32.floor(t * 20.0 + 0.5) / 20.0
+                .Size => a.size = std.f32.floor(12.0 + t * 16.0 + 0.5)
+                .Width => a.width = std.f32.floor(46.0 + t * 54.0 + 0.5) * 10.0
+            }
+            a.relay()
+            a.jobs.push(.SavePrefs)
+        }
+        .Flip { which } => {
+            match which {
+                .Dark => a.dark = !a.dark
+                .Tidy => a.tidy = !a.tidy
+                .Focus => a.focus = !a.focus
+                .Typewriter => a.typewriter = !a.typewriter
+                .Spell => {
+                    a.spelling = !a.spelling
+                    a.spell_rev += 1
+                    for i in 0..a.page.paras.len() { a.page.paras[i].bad.clear() }
+                }
+                .Run => a.run = !a.run
+                .Sidebar => a.columns = if a.cols() == 0 { 2 } else { a.cols() - 1 }
+            }
+            a.reveal()
+            a.wheel_list(0.0)
+            a.jobs.push(.SavePrefs)
+        }
+        .New => { a.panel = .None; a.jobs.push(.New); a.want_focus = .Some(.Page) }
+        .Trash => { a.panel = .None; if a.name is .Some(_) { a.jobs.push(.Trash { on: true }) } }
+        .Restore => { a.panel = .None; a.jobs.push(.Trash { on: false }) }
+        .AskEmpty => { a.asking = true; a.toast = ""; a.offer = .None; a.want_focus = .Some(.Cancel) }
+        .CancelAsk => a.asking = false
+        .EmptyTrash => { a.asking = false; a.jobs.push(.Empty) }
+        .Pin => { a.panel = .None; a.jobs.push(.Pin) }
+        .Duplicate => { a.panel = .None; a.jobs.push(.Duplicate) }
+        .Reveal => { a.panel = .None; a.jobs.push(.Reveal) }
+        .ExportHtml => { a.panel = .None; a.jobs.push(.ExportHtml) }
+        .ExportImage => { a.panel = .None; a.jobs.push(.ExportImage) }
+        .CopyHtml => { a.panel = .None; a.jobs.push(.CopyHtml) }
+        .Import => { a.panel = .None; a.jobs.push(.Import) }
+        .ChooseFolder => { a.panel = .None; a.jobs.push(.ChooseFolder) }
+        .Beat => {
+            if !a.dirty() { a.kept_ns = a.now_ns }
+            // A pause saves. So does writing on for a while without one.
+            if a.dirty() && (a.now_ns > a.edited_ns + 700_000_000 || a.now_ns > a.kept_ns + 5_000_000_000) { a.jobs.push(.Save); a.tongue_due = true } else if !a.dirty() { a.jobs.push(.Check) }
+        }
+        .Tick => {
+            // Holding a drag past the edge keeps scrolling.
+            if a.dragging && a.moved && (a.drag_y < 0.0 || a.drag_y > a.page_h()) {
+                a.scroll_to(a.scroll + (if a.drag_y < 0.0 { a.drag_y } else { a.drag_y - a.page_h() }) * 0.4)
+                a.drag_to()
+            }
+        }
+        .Escape => {
+            if a.asking { a.asking = false }
+            else if !(a.panel is .None) { a.panel = .None }
+            else if a.find_open { a.find_open = false; a.hits.clear() }
+            else if !a.query.value.is_empty() { a.query.set(""); a.relist() }
+            a.drop = .None
+            a.want_focus = .Some(.Page)
+        }
+        .Quit => { a.jobs.push(.Save); a.quitting = true }
+    }
+}

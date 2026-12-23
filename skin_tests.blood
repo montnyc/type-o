@@ -1,0 +1,22 @@
+namespace typeo.skin
+
+priv fn part(v: u8) -> f32 { let c = v.to_f32() / 255.0; if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) } }
+priv fn light(c: typeo.ink.Rgb) -> f32 { 0.2126 * part(c.r) + 0.7152 * part(c.g) + 0.0722 * part(c.b) }
+priv fn contrast(a: typeo.ink.Rgb, b: typeo.ink.Rgb) -> f32 {
+    let x = light(a) + 0.05
+    let y = light(b) + 0.05
+    if x > y { x / y } else { y / x }
+}
+
+test "every text color is readable on every surface, in both looks" {
+    for dark in [true, false] {
+        let s = of(dark)
+        assert contrast(s.soft, s.found) >= 4.5 && contrast(s.ink, s.found) >= 4.5
+        for back in [s.page, s.surface] {
+            for text in [s.ink, s.soft, s.faint, s.red_text] { assert contrast(text, back) >= 4.5 }
+            // Big type and marks need 3 to 1.
+            assert contrast(s.red, back) >= 3.0
+        }
+        for i in 0..3u64 { assert contrast(on_pen(s, i, dark), pen(s, i)) >= 4.5 }
+    }
+}

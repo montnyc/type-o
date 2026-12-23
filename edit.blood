@@ -1,0 +1,893 @@
+/// The text being edited: its selection, its undo history and every command that changes it.
+/// Nothing here draws, reads files or knows the time beyond what it is told.
+namespace typeo.edit
+
+/// One change: at `at`, `removed` became `inserted`.
+pub struct Change {
+    at: u64
+    removed: str
+    inserted: str
+    anchor: u64
+    caret: u64
+    /// Changes that share a group undo together.
+    group: u64
+}
+
+/// Ink laid down recently, and when, so the page can show it running.
+@derive(Copy)
+pub struct Fresh { from: u64, to: u64, born_ns: u64, load: f32 }
+
+/// Words that took extra ink because they were typed fast or hard. `level` runs from 1 to `HEAVIEST`.
+@derive(Copy, Eq)
+pub struct Heavy { from: u64, to: u64, level: u64 }
+
+pub const HEAVIEST: u64 = 6
+/// Only how the page looks, so past this many the first ones go back to plain ink.
+priv const MAX_HEAVY: u64 = 4_000
+/// Letters a second that leave calm ink, and that soak the page.
+priv const CALM: f32 = 4.0
+priv const FURIOUS: f32 = 10.0
+
+pub struct Buffer {
+    text: str = ""
+    anchor: u64 = 0
+    caret: u64 = 0
+    /// Goes up with every change to the text.
+    rev: u64 = 0
+    fresh: Vec<Fresh> = []
+    /// In order, and never overlapping.
+    heavy: Vec<Heavy> = []
+    /// Leaves every word in plain ink. The heavy ones are still known, for when this is off again.
+    calm: bool = false
+    /// Where the caret was after the last change. A word is not called misspelled while it is being typed.
+    typed_at: u64 = std.u64.MAX
+    /// How fast the last few letters came, from 0 to 1.
+    heat: f32 = 0.0
+    now_ns: u64 = 0
+    priv undo: Vec<Change> = []
+    priv redo: Vec<Change> = []
+    priv undo_bytes: u64 = 0
+    priv group: u64 = 0
+    priv typed_ns: u64 = 0
+    priv typing: bool = false
+}
+
+priv const UNDO_BYTES: u64 = 16_777_216
+priv const UNDO_STEPS: u64 = 10_000
+/// Typing pauses longer than this start a new undo step.
+priv const TYPING_GAP_NS: u64 = 900_000_000
+priv const MAX_FRESH: u64 = 64
+
+pub fn Buffer.open(move text: str) -> Buffer { Buffer { text: move text } }
+
+pub fn Buffer.start(b: Buffer) -> u64 { if b.anchor < b.caret { b.anchor } else { b.caret } }
+pub fn Buffer.end(b: Buffer) -> u64 { if b.anchor < b.caret { b.caret } else { b.anchor } }
+pub fn Buffer.selected(b: Buffer) -> str { b.text[b.start()..b.end()].clone() }
+pub fn Buffer.can_undo(b: Buffer) -> bool { !b.undo.is_empty() }
+pub fn Buffer.can_redo(b: Buffer) -> bool { !b.redo.is_empty() }
+
+/// The whole character before `at`, counting an accent or a joined emoji as one.
+pub fn before(s: str, at: u64) -> u64 { if at == 0 { 0 } else { ui.doc.boundary(s, at - 1, .Before) } }
+pub fn after(s: str, at: u64) -> u64 { if at >= s.len() { s.len() } else { ui.doc.boundary(s, at + 1, .After) } }
+
+pub fn line_start(s: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && s.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+pub fn line_end(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && s.byte(i) != '\n' { i += 1 }
+    i
+}
+
+priv fn wordy(b: u8) -> bool { b >= 128 || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '\'' }
+
+/// Whether byte `i` belongs to a word. Dashes, curly quotes and spaces outside ASCII do not.
+priv fn in_word(s: str, i: u64) -> bool {
+    if s.byte(i) < 128 { return wordy(s.byte(i)) }
+    let at = i
+    while at > 0 && !s.is_char_boundary(at) { at -= 1 }
+    let c: u32 = std.text.decode_char(s, at).c
+    if c == 0x2019 || c == 0x200D { return true }
+    !((c >= 0xA0 && c <= 0xBF && c != 0xAA && c != 0xB5 && c != 0xBA) || c == 0xD7 || c == 0xF7 || (c >= 0x2000 && c <= 0x206F) || (c >= 0x3000 && c <= 0x303F))
+}
+
+pub fn word_before(s: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && !in_word(s, i - 1) { i -= 1 }
+    while i > 0 && in_word(s, i - 1) { i -= 1 }
+    i
+}
+
+pub fn word_after(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && !in_word(s, i) { i += 1 }
+    while i < s.len() && in_word(s, i) { i += 1 }
+    i
+}
+
+/// Puts the caret at `at`. With `keep`, the selection stretches to it.
+pub fn Buffer.place(mut b: Buffer, at: u64, keep: bool) {
+    let to = ui.doc.boundary(b.text, if at > b.text.len() { b.text.len() } else { at }, .Before)
+    b.caret = to
+    if !keep { b.anchor = to }
+    b.typing = false
+}
+
+pub fn Buffer.select(mut b: Buffer, from: u64, to: u64) {
+    b.place(from, false)
+    b.place(to, true)
+}
+
+pub fn Buffer.select_word(mut b: Buffer, at: u64) {
+    let from = at
+    let to = at
+    while from > 0 && in_word(b.text, from - 1) { from -= 1 }
+    while to < b.text.len() && in_word(b.text, to) { to += 1 }
+    if from == to { to = after(b.text, at) }
+    b.select(from, to)
+}
+
+pub fn Buffer.select_line(mut b: Buffer, at: u64) {
+    let from = line_start(b.text, at)
+    let to = line_end(b.text, at)
+    b.select(from, if to < b.text.len() { to + 1 } else { to })
+}
+
+priv fn moved(at: u64, from: u64, removed: u64, inserted: u64) -> u64 {
+    if at <= from { at } else if at >= from + removed { at - removed + inserted } else { from + inserted }
+}
+
+priv fn Buffer.splice(mut b: Buffer, at: u64, removed: u64, inserted: str) {
+    let next: str = ""
+    std.text.reserve(mut next, b.text.len() - removed + inserted.len())
+    next.push(b.text[0..at])
+    next.push(inserted)
+    next.push(b.text[(at + removed)..b.text.len()])
+    b.text = move next
+    b.rev += 1
+    let kept: Vec<Fresh> = []
+    for f in b.fresh {
+        let from = moved(f.from, at, removed, inserted.len())
+        let to = moved(f.to, at, removed, inserted.len())
+        if to > from { kept.push(Fresh { from, to, born_ns: f.born_ns, load: f.load }) }
+    }
+    b.fresh = move kept
+    if inserted.len() > 0 {
+        if b.fresh.len() >= MAX_FRESH { let _ = try b.fresh.remove(0) }
+        b.fresh.push(Fresh { from: at, to: at + inserted.len(), born_ns: b.now_ns, load: 0.0 })
+    }
+    if !b.heavy.is_empty() { b.shift_heavy(at, removed, inserted.len()) }
+}
+
+/// Keeps the heavy words in place when text before, after or inside them changes.
+priv fn Buffer.shift_heavy(mut b: Buffer, at: u64, removed: u64, inserted: u64) {
+    let out: Vec<Heavy> = Vec.with_capacity(b.heavy.len() + 1)
+    let end = at + removed
+    for h in b.heavy {
+        if h.to <= at { out.push(h); continue }
+        if h.from >= end { out.push(Heavy { from: h.from - removed + inserted, to: h.to - removed + inserted, level: h.level }); continue }
+        if h.from < at { out.push(Heavy { from: h.from, to: at, level: h.level }) }
+        if h.to > end { out.push(Heavy { from: at + inserted, to: h.to - removed + inserted, level: h.level }) }
+    }
+    b.heavy = move out
+}
+
+/// Marks what was just typed as heavy ink. `from..to` lies inside no other heavy words.
+pub fn Buffer.press_hard(mut b: Buffer, from: u64, to: u64, level: u64) {
+    let i: u64 = 0
+    while i < b.heavy.len() && b.heavy[i].from < from { i += 1 }
+    if i > 0 { if b.heavy[i - 1].to == from && b.heavy[i - 1].level == level { b.heavy[i - 1].to = to; return } }
+    let _ = try b.heavy.insert(i, Heavy { from, to, level })
+    if b.heavy.len() > MAX_HEAVY { let _ = try b.heavy.remove(0) }
+}
+
+/// How much extra ink byte `at` took, from 0 to 1.
+pub fn Buffer.load_at(b: Buffer, at: u64) -> f32 {
+    if b.calm { return 0.0 }
+    let lo: u64 = 0
+    let hi = b.heavy.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if b.heavy[mid].to <= at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < b.heavy.len() && b.heavy[lo].from <= at { b.heavy[lo].level.to_f32() / HEAVIEST.to_f32() } else { 0.0 }
+}
+
+/// Works out how hard the last letters were typed. A Mac keyboard cannot say how hard a key was
+/// hit, so speed stands in for it, and capitals and exclamation marks land harder.
+priv fn Buffer.warm(mut b: Buffer, text: str) -> f32 {
+    let gap_ns = if b.now_ns > b.typed_ns { b.now_ns - b.typed_ns } else { 1 }
+    if !b.typing || gap_ns > TYPING_GAP_NS { b.heat = 0.0 } else {
+        let rate = 1_000_000_000.0 / gap_ns.to_f32()
+        let t = (rate - CALM) / (FURIOUS - CALM)
+        // It takes a few letters to get going and a few to calm down.
+        b.heat += ((if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }) - b.heat) * 0.18
+    }
+    let first = text.byte(0)
+    let hit = b.heat + (if text.len() == 1 && ((first >= 'A' && first <= 'Z') || first == '!') { 0.34 } else { 0.0 })
+    if hit > 1.0 { 1.0 } else { hit }
+}
+
+/// Replaces `from..to` with `with`, records it for undo, and leaves the caret after it.
+pub fn Buffer.replace(mut b: Buffer, from: u64, to: u64, with: str) {
+    if from == to && with.is_empty() { return }
+    let change = Change { at: from, removed: b.text[from..to].clone(), inserted: with.clone(), anchor: b.anchor, caret: b.caret, group: b.group }
+    b.undo_bytes += change.removed.len() + change.inserted.len()
+    b.undo.push(move change)
+    b.redo.clear()
+    // Old steps are dropped whole: half a step undone would leave the text in a state it never had.
+    while (b.undo.len() > UNDO_STEPS || b.undo_bytes > UNDO_BYTES) && b.undo[0].group != b.group {
+        let group = b.undo[0].group
+        while b.undo[0].group == group {
+            let .Some(old) = (try b.undo.remove(0)).ok() else { break }
+            b.undo_bytes -= old.removed.len() + old.inserted.len()
+        }
+    }
+    b.splice(from, to - from, with)
+    b.caret = from + with.len()
+    b.anchor = b.caret
+}
+
+/// Everything until the next `begin` undoes as one step.
+pub fn Buffer.begin(mut b: Buffer) {
+    b.group += 1
+    b.typing = false
+}
+
+pub fn Buffer.undo_last(mut b: Buffer) {
+    b.typing = false
+    let group: Option<u64> = .None
+    loop {
+        let n = b.undo.len()
+        if n == 0 { break }
+        if group is .Some(g) && b.undo[n - 1].group != g { break }
+        let .Some(c) = (try b.undo.pop()).ok() else { break }
+        group = .Some(c.group)
+        b.undo_bytes -= c.removed.len() + c.inserted.len()
+        b.splice(c.at, c.inserted.len(), c.removed)
+        b.anchor = c.anchor
+        b.caret = c.caret
+        b.redo.push(move c)
+    }
+}
+
+pub fn Buffer.redo_last(mut b: Buffer) {
+    b.typing = false
+    let group: Option<u64> = .None
+    loop {
+        let n = b.redo.len()
+        if n == 0 { break }
+        if group is .Some(g) && b.redo[n - 1].group != g { break }
+        let .Some(c) = (try b.redo.pop()).ok() else { break }
+        group = .Some(c.group)
+        b.undo_bytes += c.removed.len() + c.inserted.len()
+        b.splice(c.at, c.removed.len(), c.inserted)
+        b.caret = c.at + c.inserted.len()
+        b.anchor = b.caret
+        b.undo.push(move c)
+    }
+}
+
+/// Text from the keyboard. Runs of typing undo together; a pause or a new line starts a new step.
+pub fn Buffer.type_text(mut b: Buffer, text: str) {
+    let wraps = b.anchor != b.caret && (text == "*" || text == "_" || text == "`" || text == "~" || text == "=" || text == "(" || text == "[" || text == "\"")
+    if wraps {
+        b.begin()
+        let from = b.start()
+        let to = b.end()
+        let close = match text { "(" => ")", "[" => "]", _ => text }
+        b.replace(to, to, close)
+        b.replace(from, from, text)
+        b.anchor = from + 1
+        b.caret = to + 1
+        return
+    }
+    if !b.typing || b.now_ns > b.typed_ns + TYPING_GAP_NS || b.anchor != b.caret { b.group += 1 }
+    let from = b.start()
+    let to = b.end()
+    let load = if text.is_empty() { 0.0 } else { b.warm(text) }
+    b.replace(from, to, text)
+    let level = (load * HEAVIEST.to_f32() + 0.3).to_u64()
+    if level > 0 && !b.calm {
+        b.press_hard(from, from + text.len(), level)
+        if b.fresh.len() > 0 { b.fresh[b.fresh.len() - 1].load = level.to_f32() / HEAVIEST.to_f32() }
+    }
+    b.typing = true
+    b.typed_ns = b.now_ns
+}
+
+pub fn Buffer.paste(mut b: Buffer, text: str) {
+    b.begin()
+    let clean = text.replace("\r\n", "\n").replace("\r", "\n")
+    let from = b.start()
+    let to = b.end()
+    // Pasting an address over selected words turns them into a link.
+    if from < to && !b.selected().contains("\n") && (clean.starts_with("https://") || clean.starts_with("http://")) && !clean.contains("\n") && !clean.contains(" ") {
+        let words = b.selected()
+        b.replace(from, to, "[$words]($clean)")
+        return
+    }
+    b.replace(from, to, clean)
+}
+
+@derive(Copy, Eq)
+pub enum Reach { Char, Word, Line }
+
+pub fn Buffer.delete_back(mut b: Buffer, reach: Reach) {
+    if b.anchor != b.caret { b.begin(); b.replace(b.start(), b.end(), ""); return }
+    if b.caret == 0 { return }
+    let from = match reach {
+        .Char => before(b.text, b.caret)
+        .Word => word_before(b.text, b.caret)
+        .Line => { let s = line_start(b.text, b.caret); if s == b.caret { b.caret - 1 } else { s } }
+    }
+    if !(reach is .Char) || !b.typing { b.begin() }
+    b.replace(from, b.caret, "")
+    if reach is .Char { b.typing = true; b.typed_ns = b.now_ns }
+}
+
+pub fn Buffer.delete_ahead(mut b: Buffer, reach: Reach) {
+    if b.anchor != b.caret { b.begin(); b.replace(b.start(), b.end(), ""); return }
+    if b.caret >= b.text.len() { return }
+    b.begin()
+    let to = match reach {
+        .Char => after(b.text, b.caret)
+        .Word => word_after(b.text, b.caret)
+        .Line => { let e = line_end(b.text, b.caret); if e == b.caret { e + 1 } else { e } }
+    }
+    b.replace(b.caret, to, "")
+}
+
+priv fn repeat(s: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+/// Return: carries on a list or quote, and an empty item ends it.
+pub fn Buffer.newline(mut b: Buffer, in_code: bool) {
+    b.begin()
+    let from = b.start()
+    let to = b.end()
+    let ls = line_start(b.text, from)
+    let line = b.text[ls..line_end(b.text, from)].clone()
+    let l = typeo.mark.read(line, in_code)
+    let pad = line[0..l.indent].clone()
+    let next: str = match l.kind {
+        .Bullet => "$pad${line[l.indent..l.body]}"
+        .Task { .. } => "$pad${line[l.indent..(l.indent + 2)]}[ ] "
+        .Quote => "$pad> "
+        .Number => {
+            let e = l.indent
+            while line.byte(e) >= '0' && line.byte(e) <= '9' { e += 1 }
+            let n = std.num.parse_u64(line[l.indent..e]) ?? 0
+            "$pad${n + 1}${line[e..l.body]}"
+        }
+        _ => if in_code { pad } else { "" }
+    }
+    if from == to && next.len() > 0 && !in_code && l.body > 0 {
+        if line[l.body..line.len()].trim().is_empty() { b.replace(ls, ls + line.len(), ""); return }
+        // Return inside the marker itself just pushes the line down.
+        if from < ls + l.body { b.replace(from, from, "\n"); return }
+    }
+    b.replace(from, to, "\n$next")
+    if l.kind is .Number { b.renumber() }
+}
+
+/// Counts on from the numbered line at the caret, as far as the numbers below it ran in order.
+priv fn Buffer.renumber(mut b: Buffer) {
+    let caret = b.caret
+    let first = line_start(b.text, caret)
+    let end = line_end(b.text, caret)
+    let l = typeo.mark.read(b.text[first..end], false)
+    if !(l.kind is .Number) { return }
+    let (last, _) = number_at(b.text, first + l.indent)
+    while end < b.text.len() {
+        let ls = end + 1
+        end = line_end(b.text, ls)
+        let m = typeo.mark.read(b.text[ls..end], false)
+        // Lines set further in belong to the item above them.
+        if m.indent > l.indent { continue }
+        if !(m.kind is .Number) || m.indent != l.indent { break }
+        let (n, stop) = number_at(b.text, ls + m.indent)
+        if n != last { break }
+        last = n + 1
+        let old = b.text.len()
+        b.replace(ls + m.indent, stop, "$last")
+        end += b.text.len() - old
+    }
+    b.anchor = caret
+    b.caret = caret
+}
+
+priv fn number_at(s: str, at: u64) -> (u64, u64) {
+    let e = at
+    while e < s.len() && s.byte(e) >= '0' && s.byte(e) <= '9' { e += 1 }
+    (std.num.parse_u64(s[at..e]) ?? 0, e)
+}
+
+/// Bold, italic and the rest: wraps the selection or the word at the caret, or unwraps it.
+/// A place at or after `at` that is not inside the mark that starts its line, such as `# ` or `- [ ] `.
+pub fn past_mark(s: str, at: u64) -> u64 {
+    let from = line_start(s, at)
+    let l = typeo.mark.read(s[from..line_end(s, at)], false)
+    if at < from + l.body { from + l.body } else { at }
+}
+
+pub fn Buffer.toggle_wrap(mut b: Buffer, mark: str, pen: str) {
+    if b.restyle(mark, pen) { return }
+    b.begin()
+    if b.anchor == b.caret {
+        let at = past_mark(b.text, b.caret)
+        b.place(at, false)
+        let left = at > 0 && wordy(b.text.byte(at - 1))
+        let right = at < b.text.len() && wordy(b.text.byte(at))
+        if left || right { b.select_word(at) } else {
+            b.replace(at, at, "$mark$pen$mark")
+            b.place(at + mark.len() + pen.len(), false)
+            return
+        }
+    }
+    let from = b.start()
+    let to = b.end()
+    if from != to { from = past_mark(b.text, from) }
+    if from > to { return }
+    // Marks never wrap spaces or line ends, or Markdown would not see them.
+    while from < to && (b.text.byte(from) == ' ' || b.text.byte(from) == '\n') { from += 1 }
+    while to > from && (b.text.byte(to - 1) == ' ' || b.text.byte(to - 1) == '\n') { to -= 1 }
+    if from == to { return }
+    let n = mark.len()
+    let words = b.text[from..to].clone()
+    // `*` inside `**` is bold, not italic.
+    let lone = n > 1 || !(from >= 2 && b.text.byte(from - 2) == mark.byte(0)) || (from >= 3 && b.text.byte(from - 3) == mark.byte(0))
+    let old_pen: u64 = if mark == "==" { pen_before(b.text, from) } else { 0 }
+    let open = n + old_pen
+    if from >= open && to + n <= b.text.len() && typeo.mark.at_is(b.text, from - open, mark) && typeo.mark.at_is(b.text, to, mark) && lone {
+        if mark == "==" && b.text[(from - old_pen)..from] != pen {
+            b.replace(from - old_pen, from, pen)
+            b.select(from - old_pen + pen.len(), to - old_pen + pen.len())
+            return
+        }
+        b.replace(to, to + n, "")
+        b.replace(from - open, from, "")
+        b.select(from - open, to - open)
+        return
+    }
+    if words.len() > 2 * n && words.starts_with(mark) && words.ends_with(mark) && !words.contains("\n") {
+        let inner = words[n..(words.len() - n)].clone()
+        b.replace(from, to, inner)
+        b.select(from, from + inner.len())
+        return
+    }
+    if words.contains("\n") {
+        // Markdown marks stop at the end of a line, so each line gets its own pair.
+        let out: Vec<str> = []
+        for line in words.split("\n") {
+            let l = typeo.mark.read(line, false)
+            let body = line[l.body..line.len()]
+            out.push(if body.trim().is_empty() { line.clone() } else { "${line[0..l.body]}$mark$pen$body$mark" })
+        }
+        let all = std.text.join(out, "\n")
+        b.replace(from, to, all)
+        b.select(from, from + all.len())
+        return
+    }
+    b.replace(from, to, "$mark$pen$words$mark")
+    b.select(from + n + pen.len(), from + n + pen.len() + words.len())
+}
+
+priv fn pen_before(s: str, at: u64) -> u64 {
+    for p in 1..typeo.mark.PENS {
+        let e = typeo.mark.pen_emoji(p)
+        if at >= e.len() && typeo.mark.at_is(s, at - e.len(), e) { return e.len() }
+    }
+    0
+}
+
+/// One line's share of the selection, without its outer spaces. `s..e` are bytes of the line.
+priv struct Stretch { at: u64, s: u64, e: u64, line: str, pairs: Vec<typeo.mark.Pair> }
+
+priv fn Buffer.stretches(b: Buffer) -> Vec<Stretch> {
+    let out: Vec<Stretch> = []
+    let ls = line_start(b.text, b.start())
+    loop {
+        let le = line_end(b.text, ls)
+        let line = b.text[ls..le].clone()
+        let l = typeo.mark.read(line, false)
+        let s = if b.start() > ls { b.start() - ls } else { 0 }
+        if s < l.body { s = l.body }
+        let e = (if b.end() < le { b.end() } else { le }) - ls
+        while s < e && (line.byte(s) == ' ' || line.byte(s) == '\t') { s += 1 }
+        while e > s && (line.byte(e - 1) == ' ' || line.byte(e - 1) == '\t') { e -= 1 }
+        if s < e { out.push(Stretch { at: ls, s, e, line: move line, pairs: l.pairs.clone() }) }
+        if le >= b.end() || le >= b.text.len() { break }
+        ls = le + 1
+    }
+    out
+}
+
+/// Whether every letter of the stretch already has the style.
+priv fn covered(t: Stretch, flag: u32) -> bool {
+    let any = false
+    for i in t.s..t.e {
+        if t.line.byte(i) == ' ' { continue }
+        let sign = false
+        let inside = false
+        for p in t.pairs {
+            if (i >= p.open && i < p.inner) || (i >= p.close && i < p.end) { sign = true }
+            if p.flags & flag != 0 && i >= p.inner && i < p.close { inside = true }
+        }
+        if sign { continue }
+        if !inside { return false }
+        any = true
+    }
+    any
+}
+
+/// Handles text that has marks already: takes the style off a whole run, changes its pen, or
+/// stretches it, so marks never end up doubled or crossed. Returns false if there are none.
+priv fn Buffer.restyle(mut b: Buffer, mark: str, pen: str) -> bool {
+    let flag: u32 = match mark { "**" => typeo.mark.BOLD, "*" => typeo.mark.ITALIC, "~~" => typeo.mark.STRIKE, "`" => typeo.mark.CODE, _ => typeo.mark.PEN }
+    let was = (b.anchor, b.caret)
+    let lone = false
+    let inside: u64 = 0
+    if b.anchor == b.caret {
+        let at = b.caret
+        let ls = line_start(b.text, at)
+        let run: Option<typeo.mark.Pair> = .None
+        for p in typeo.mark.read(b.text[ls..line_end(b.text, at)], false).pairs { if p.flags & flag != 0 && p.inner < p.close && at >= ls + p.inner && at <= ls + p.close { run = .Some(p) } }
+        let .Some(p) = run else {
+            // The same key again takes back a pair of marks with nothing in it.
+            let open = mark.len() + pen.len()
+            if at >= open && typeo.mark.at_is(b.text, at - open, "$mark$pen$mark") {
+                let more = at > open && b.text.byte(at - open - 1) == mark.byte(0) || at + mark.len() < b.text.len() && b.text.byte(at + mark.len()) == mark.byte(0)
+                if more { return false }
+                b.begin()
+                b.replace(at - open, at + mark.len(), "")
+                return true
+            }
+            // Just past a run of the same style, the caret goes back into it.
+            for p in typeo.mark.read(b.text[ls..line_end(b.text, at)], false).pairs {
+                if p.flags & flag == flag && at == ls + p.end && b.text[(ls + p.inner - pen.len())..(ls + p.inner)] == pen { b.place(ls + p.close, false); return true }
+            }
+            // At the end of a word the caret stays there, so typing goes on and does not replace it.
+            if at > 0 && in_word(b.text, at - 1) && !(at < b.text.len() && in_word(b.text, at)) {
+                let from = word_before(b.text, at)
+                b.begin()
+                b.replace(from, at, "$mark$pen${b.text[from..at]}$mark")
+                b.place(b.caret - mark.len(), false)
+                return true
+            }
+            return false
+        }
+        // Straight after typing, the key that began the style also ends it: the caret steps out.
+        if at == ls + p.close && b.typing && b.text[(ls + p.inner - pen.len())..(ls + p.inner)] == pen { b.place(ls + p.end, false); return true }
+        b.select(ls + p.inner, ls + p.close)
+        inside = at - ls - p.inner
+        lone = true
+    }
+    let all = b.stretches()
+    let off = !all.is_empty()
+    let same_pen = true
+    let touched = false
+    for t in all {
+        if !covered(t, flag) { off = false }
+        for p in t.pairs {
+            if p.open > t.e || p.end < t.s { continue }
+            let mine = p.flags & flag != 0
+            let apart = p.open == t.e || p.end == t.s
+            if mine && !apart && t.line[(if p.open + 2 < p.inner { p.open + 2 } else { p.inner })..p.inner] != pen { same_pen = false }
+            if mine && (!apart || flag != typeo.mark.PEN) || !apart && crosses(p, t.s, t.e) { touched = true }
+        }
+    }
+    if !off && !touched { let (anchor, caret) = was; b.anchor = anchor; b.caret = caret; return false }
+    if flag == typeo.mark.PEN && !same_pen { off = false }
+    b.begin()
+    let lo: u64 = 0
+    // Measured from the end of the text, which edits further up do not move.
+    let tail: Option<u64> = .None
+    for k in 0..all.len() {
+        let t: view Stretch = all[all.len() - 1 - k]
+        let (from, to) = if off { b.lift(t, flag) } else { b.cover(t, flag, mark, pen) }
+        if tail is .None { tail = .Some(b.text.len() - to) }
+        lo = from
+    }
+    if lone { b.place(lo + inside, false) } else { b.select(lo, b.text.len() - (tail ?? 0)) }
+    true
+}
+
+/// Whether wrapping `s..e` would cut through the pair, or put marks inside code.
+priv fn crosses(p: typeo.mark.Pair, s: u64, e: u64) -> bool {
+    if s <= p.open && e >= p.end { return false }
+    p.flags & typeo.mark.CODE != 0 || s < p.inner || e > p.close
+}
+
+/// What is left of a mark once `flag` is gone: `***` is bold and italic in one.
+priv fn rest(p: typeo.mark.Pair, flag: u32) -> str {
+    let both = typeo.mark.BOLD | typeo.mark.ITALIC
+    if p.flags & both != both { "" } else if flag == typeo.mark.BOLD { "*" } else { "**" }
+}
+
+/// Takes the style off every run the stretch touches. Returns where its words are now.
+priv fn Buffer.lift(mut b: Buffer, t: Stretch, flag: u32) -> (u64, u64) {
+    let cuts: Vec<(u64, u64, str)> = []
+    for p in t.pairs {
+        if p.flags & flag == 0 || p.open >= t.e || p.end <= t.s { continue }
+        cuts.push((p.open, p.inner, rest(p, flag)))
+        cuts.push((p.close, p.end, rest(p, flag)))
+    }
+    cuts.sort_by({ x, y => let (a, _, _) = x; let (c, _, _) = y; if a > c { .Less } else if a < c { .Greater } else { .Equal } })
+    let s = t.s
+    let e = t.e
+    for cut in cuts {
+        let (from, to, left) = cut
+        b.replace(t.at + from, t.at + to, left)
+        s = moved(s, from, to - from, left.len())
+        e = moved(e, from, to - from, left.len())
+    }
+    (t.at + s, t.at + e)
+}
+
+/// Puts one pair of marks round the stretch and every run it touches.
+priv fn Buffer.cover(mut b: Buffer, t: Stretch, flag: u32, mark: str, pen: str) -> (u64, u64) {
+    let s = t.s
+    let e = t.e
+    loop {
+        let was = (s, e)
+        for p in t.pairs {
+            let mine = p.flags & flag != 0
+            if p.open > e || p.end < s { continue }
+            if p.open == e || p.end == s { if !mine || flag == typeo.mark.PEN { continue } } else if !mine && !crosses(p, s, e) { continue }
+            if p.open < s { s = p.open }
+            if p.end > e { e = p.end }
+        }
+        if was == (s, e) { break }
+    }
+    let words: str = ""
+    let i = s
+    while i < e {
+        let skip: Option<(u64, str)> = .None
+        for p in t.pairs { if p.flags & flag != 0 { if i == p.open { skip = .Some((p.inner, rest(p, flag))) } else if i == p.close { skip = .Some((p.end, rest(p, flag))) } } }
+        if skip is .Some(j) { let (to, left) = j; words.push(left); i = to; continue }
+        let next = i + std.text.decode_char(t.line, i).len
+        words.push(t.line[i..next])
+        i = next
+    }
+    b.replace(t.at + s, t.at + e, "$mark$pen$words$mark")
+    let from = t.at + s + mark.len() + pen.len()
+    (from, from + words.len())
+}
+
+/// Turns the link under the selection back into its words.
+priv fn Buffer.unlink(mut b: Buffer) -> bool {
+    let ls = line_start(b.text, b.start())
+    let line = b.text[ls..line_end(b.text, ls)].clone()
+    for p in typeo.mark.read(line, false).pairs {
+        if p.flags != typeo.mark.LINK || line.byte(p.open) != '[' || b.start() < ls + p.inner || b.end() > ls + p.end { continue }
+        if b.anchor == b.caret && b.caret == ls + p.end { continue }
+        b.begin()
+        b.replace(ls + p.open, ls + p.end, line[p.inner..p.close].clone())
+        b.select(ls + p.open, ls + p.open + p.close - p.inner)
+        return true
+    }
+    false
+}
+
+pub fn Buffer.insert_link(mut b: Buffer) {
+    if b.unlink() { return }
+    // A link cannot run over a line end, so only the first line of a selection becomes one.
+    if b.selected().contains("\n") { let all = b.stretches(); if !all.is_empty() { b.select(all[0].at + all[0].s, all[0].at + all[0].e) } }
+    b.begin()
+    let from = past_mark(b.text, b.start())
+    let to = if b.end() > from { b.end() } else { from }
+    let words = b.text[from..to].clone()
+    b.replace(from, to, "[$words](https://)")
+    if words.is_empty() { b.place(from + 1, false) } else { b.select(from + words.len() + 3, from + words.len() + 11) }
+}
+
+@derive(Copy, Eq)
+pub enum Block { Body, Heading { level: u64 }, Bullet, Number, Task, Quote }
+
+/// The end of the selection, not counting a line it only reaches the start of.
+priv fn Buffer.last(b: Buffer) -> u64 { if b.end() > b.start() && b.text.byte(b.end() - 1) == '\n' { b.end() - 1 } else { b.end() } }
+
+/// Turns every selected line into `want`, or back into plain text if they all are already.
+pub fn Buffer.set_block(mut b: Buffer, want: Block) {
+    b.begin()
+    let from = line_start(b.text, b.start())
+    let last = if b.end() > b.start() && b.text.byte(b.end() - 1) == '\n' { b.end() - 1 } else { b.end() }
+    let to = line_end(b.text, last)
+    let passage = b.text[from..to].clone()
+    let lines = passage.split("\n")
+    let same = true
+    for line in lines {
+        if lines.len() > 1 && line.trim().is_empty() { continue }
+        let k = typeo.mark.read(line, false).kind
+        let is_it = match want {
+            .Body => false
+            .Heading { level } => k == .Heading { level }
+            .Bullet => k == .Bullet
+            .Number => k == .Number
+            .Task => k is .Task { .. }
+            .Quote => k == .Quote
+        }
+        if !is_it { same = false }
+    }
+    let out: Vec<str> = []
+    let count: u64 = 1
+    for line in lines {
+        let l = typeo.mark.read(line, false)
+        let start = if l.kind is .Rule | .Fence { 0 } else { l.body }
+        let pad = line[0..(if start >= l.indent { l.indent } else { 0 })]
+        let body = line[(if start > l.indent { start } else { pad.len() })..line.len()]
+        if lines.len() > 1 && line.trim().is_empty() { out.push(line.clone()); continue }
+        let lead: str = if same { "" } else {
+            match want {
+                .Body => ""
+                .Heading { level } => "${repeat("#", level)} "
+                .Bullet => "- "
+                .Number => "$count. "
+                .Task => "- [ ] "
+                .Quote => "> "
+            }
+        }
+        count += 1
+        out.push(if want is .Heading { .. } | .Body { "$lead$body" } else { "$pad$lead$body" })
+    }
+    let all = std.text.join(out, "\n")
+    let single = lines.len() == 1
+    let tail = to - (if b.caret > to { to } else { b.caret })
+    b.replace(from, to, all)
+    let end = from + all.len()
+    if single { b.place(if tail > all.len() { from } else { end - tail }, false) } else { b.select(from, end) }
+}
+
+/// Tab and Shift-Tab. Lists move a level; elsewhere Tab types spaces.
+pub fn Buffer.indent(mut b: Buffer, deeper: bool) {
+    let from = line_start(b.text, b.start())
+    let to = line_end(b.text, b.last())
+    let l = typeo.mark.read(b.text[from..line_end(b.text, from)], false)
+    let listy = l.kind is .Bullet | .Number | .Task { .. }
+    if deeper && !listy && b.anchor == b.caret { b.type_text("    "); return }
+    b.begin()
+    let out: Vec<str> = []
+    let first: i64 = 0
+    let total: i64 = 0
+    let passage = b.text[from..to].clone()
+    for line in passage.split("\n") {
+        let step: i64 = if deeper { 4 } else {
+            let n: u64 = 0
+            while n < 4 && n < line.len() && line.byte(n) == ' ' { n += 1 }
+            if n == 0 && line.len() > 0 && line.byte(0) == '\t' { n = 1 }
+            0 - n.to_i64()
+        }
+        if out.is_empty() { first = step }
+        total += step
+        out.push(if step > 0 { "    $line" } else { line[(0 - step).to_u64()..line.len()].clone() })
+    }
+    if total == 0 { return }
+    let anchor = b.anchor
+    let caret = b.caret
+    let all = std.text.join(out, "\n")
+    b.replace(from, to, all)
+    let last_line = line_start(b.text, from + all.len())
+    b.anchor = shifted(anchor, if anchor <= caret { first } else { total }, if anchor <= caret { from } else { last_line })
+    b.caret = shifted(caret, if caret < anchor { first } else { total }, if caret < anchor { from } else { last_line })
+}
+
+priv fn shifted(at: u64, by: i64, floor: u64) -> u64 {
+    let to = at.to_i64() + by
+    if to < floor.to_i64() { floor } else { to.to_u64() }
+}
+
+/// Ticks or clears the checkbox on the line that holds `at`. Returns false if it has none.
+pub fn Buffer.toggle_task(mut b: Buffer, at: u64) -> bool {
+    let from = line_start(b.text, at)
+    let l = typeo.mark.read(b.text[from..line_end(b.text, at)], false)
+    let .Task { done } = l.kind else { return false }
+    let anchor = b.anchor
+    let caret = b.caret
+    let box = from + l.indent + 3
+    b.begin()
+    b.replace(box, box + 1, if done { " " } else { "x" })
+    b.anchor = anchor
+    b.caret = caret
+    true
+}
+
+/// Moves the selected lines up or down past their neighbor.
+pub fn Buffer.move_lines(mut b: Buffer, down: bool) {
+    let from = line_start(b.text, b.start())
+    let to = line_end(b.text, b.last())
+    if (down && to >= b.text.len()) || (!down && from == 0) { return }
+    b.begin()
+    let anchor = b.anchor
+    let caret = b.caret
+    let block = b.text[from..to].clone()
+    if down {
+        let next = b.text[(to + 1)..line_end(b.text, to + 1)].clone()
+        b.replace(from, to + 1 + next.len(), "$next\n$block")
+        b.anchor = anchor + next.len() + 1
+        b.caret = caret + next.len() + 1
+        // The last line may have no line end for the selection to reach past.
+        if b.anchor > b.text.len() { b.anchor = b.text.len() }
+        if b.caret > b.text.len() { b.caret = b.text.len() }
+    } else {
+        let ps = line_start(b.text, from - 1)
+        let prev = b.text[ps..(from - 1)].clone()
+        b.replace(ps, to, "$block\n$prev")
+        b.anchor = anchor - prev.len() - 1
+        b.caret = caret - prev.len() - 1
+    }
+}
+
+/// Where `want` appears, ignoring ASCII case.
+pub fn find_all(text: str, want: str) -> Vec<u64> {
+    let hits: Vec<u64> = []
+    let n = want.len()
+    if n == 0 { return hits }
+    let i: u64 = 0
+    while find_from(text, want, i) is .Some(at) { hits.push(at); i = at + n }
+    hits
+}
+
+/// Whether `want` appears at all, ignoring ASCII case. It stops at the first match.
+pub fn has(text: str, want: str) -> bool { !want.is_empty() && find_from(text, want, 0) is .Some(_) }
+
+/// The first `want` at or after `from`, ignoring ASCII case. `want` must not be empty.
+priv fn find_from(text: str, want: str, from: u64) -> Option<u64> {
+    let t: [u8] = text
+    let w: [u8] = want
+    let n = w.len()
+    let head = lower(w[0])
+    let i = from
+    while i + n <= t.len() {
+        if lower(t[i]) == head {
+            let k: u64 = 1
+            while k < n && lower(t[i + k]) == lower(w[k]) { k += 1 }
+            if k == n { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Replaces every match in one undo step and says how many there were.
+pub fn Buffer.replace_all(mut b: Buffer, want: str, with: str) -> u64 {
+    let hits = find_all(b.text, want)
+    if hits.is_empty() { return 0 }
+    b.begin()
+    // One change, however many matches: a change for each would copy the whole note each time.
+    let from = hits[0]
+    let to = hits[hits.len() - 1] + want.len()
+    let next: str = ""
+    let wet: Vec<Fresh> = []
+    let at = from
+    for hit in hits {
+        next.push(b.text[at..hit])
+        if with.len() > 0 && wet.len() < MAX_FRESH { wet.push(Fresh { from: from + next.len(), to: from + next.len() + with.len(), born_ns: b.now_ns, load: 0.0 }) }
+        next.push(with)
+        at = hit + want.len()
+    }
+    b.replace(from, to, next)
+    // Only the new words are wet, not all the text between them.
+    b.fresh = move wet
+    hits.len()
+}
+
+pub fn words(text: str) -> u64 {
+    let b: [u8] = text
+    let n: u64 = 0
+    let inside = false
+    for i in 0..b.len() {
+        let w = in_word(text, i)
+        if w && !inside { n += 1 }
+        inside = w
+    }
+    n
+}

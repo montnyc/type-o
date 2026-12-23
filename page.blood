@@ -1,0 +1,516 @@
+/// Inks one row of text at a time. A row becomes a strip of pixels, and a strip is only redrawn
+/// when something on it changes, so a still page costs nothing.
+namespace typeo.page
+
+/// Blank paper either side of the text, so ink can run past the margin. In points.
+pub const PAD: f32 = 40.0
+
+priv const RUN_NS: u64 = 1_700_000_000
+priv const RUN_STEPS: f32 = 14.0
+/// How far fully soaked ink runs, as a share of the type size.
+priv const RUN_SHARE: f32 = 0.062
+
+@derive(Copy, Eq)
+pub struct Look { dark: bool, bleed: f32, scale: f32 }
+
+// Tones a column of ink can take.
+priv const INK: u8 = 0
+priv const FAINT: u8 = 1
+priv const RED: u8 = 2
+priv const DONE: u8 = 3
+priv const ON_RED: u8 = 4
+priv const ON_LIGHT: u8 = 5
+priv const STRAW: u8 = 6
+priv const SOFT: u8 = 7
+priv const RED_TEXT: u8 = 8
+
+/// Drawn letters to keep. One look at one size takes a few hundred.
+priv const MOST_SHOTS: u64 = 4096
+
+/// How thirsty the page is. Cotton rag is 1.
+priv const THIRST: f32 = 1.0
+
+pub fn Look.flow(look: Look) -> typeo.ink.Flow {
+    let s = typeo.skin.of(look.dark)
+    typeo.ink.Flow {
+        inks: [s.ink, s.faint, s.red, s.faint, typeo.skin.on_pen(s, 0, look.dark), s.on_label, if look.dark { s.straw } else { typeo.ink.Rgb { r: 122, g: 88, b: 16 } }, s.soft, s.red_text]
+        weights: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        fresh: s.red_text
+        bleed: look.bleed
+        thirst: THIRST
+    }
+}
+
+pub fn Look.stock(look: Look) -> typeo.ink.Stock {
+    let s = typeo.skin.of(look.dark)
+    typeo.ink.Stock { base: s.page, tooth: s.tooth, thirst: THIRST }
+}
+
+/// Rasterized glyphs and the working sheet, kept between strips.
+pub struct Press {
+    grain: typeo.ink.Grain
+    sheet: typeo.ink.Sheet
+    priv known: Map<u64, u64>
+    priv shots: Vec<typeo.font.Bitmap>
+}
+
+pub fn Press.new() -> Press {
+    Press { grain: typeo.ink.Grain.new(7), sheet: typeo.ink.Sheet.new(), known: Map.new(), shots: [] }
+}
+
+priv fn Press.shot(mut p: Press, t: typeo.lay.Type, face: u8, gid: u64, px: f32) -> u64 {
+    let slot = t.slots[face.to_u64()]
+    let key = slot * 1_099_511_627_776 + (px * 8.0).to_u64() * 1_048_576 + gid
+    if p.known.lookup(key) is .Some(at) { return at }
+    let made = t.faces[slot].rasterize(gid, px, 0.0)
+    p.shots.push(move made)
+    let at = p.shots.len() - 1
+    p.known.insert(key, at)
+    at
+}
+
+/// How far ink laid at `born_ns` has run by `now_ns`: 0 when it lands, 1 when it has dried.
+pub fn run_of(born_ns: u64, now_ns: u64, load: f32) -> f32 {
+    let run_ns = lasts(load)
+    if now_ns >= born_ns + run_ns { return 1.0 }
+    let t = (now_ns - (if born_ns < now_ns { born_ns } else { now_ns })).to_f32() / run_ns.to_f32()
+    let u = 1.0 - t
+    let eased = 1.0 - u * u * u
+    std.f32.floor(eased * RUN_STEPS) / RUN_STEPS
+}
+
+/// Heavy ink takes longer to dry.
+priv fn lasts(load: f32) -> u64 { (RUN_NS.to_f32() * (1.0 + load)).to_u64() }
+
+pub fn still_wet(f: typeo.edit.Fresh, now_ns: u64) -> bool { now_ns < f.born_ns + lasts(f.load) }
+
+/// When ink next looks different, or none once it is dry.
+pub fn next_step(f: typeo.edit.Fresh, now_ns: u64) -> Option<u64> {
+    if !still_wet(f, now_ns) { return .None }
+    let left = 1.0 - (run_of(f.born_ns, now_ns, f.load) * RUN_STEPS + 1.0) / RUN_STEPS
+    let share = 1.0 - (if left > 0.0 { std.f32.cbrt(left) } else { 0.0 })
+    // A little late, so that the step has surely been reached.
+    let at = f.born_ns + (share * lasts(f.load).to_f32()).to_u64() + 200_000
+    .Some(if at > now_ns { at } else { now_ns + 1_000_000 })
+}
+
+/// Whether any fresh ink lies on bytes `from..to`.
+priv fn touched(b: typeo.edit.Buffer, from: u64, to: u64) -> bool {
+    for f in b.fresh { if f.from < to && f.to > from { return true } }
+    false
+}
+
+priv fn wetness(b: typeo.edit.Buffer, at: u64) -> f32 {
+    let least: f32 = 1.0
+    for f in b.fresh { if at >= f.from && at < f.to { let r = run_of(f.born_ns, b.now_ns, f.load); if r < least { least = r } } }
+    least
+}
+
+@overflow(wrap)
+priv fn stir(h: u64, v: u64) -> u64 { (h ^ v) * 1099511628211 }
+
+/// Whether a misspelled word is marked. The one being typed is not finished, so it is left alone.
+pub fn missed(b: typeo.edit.Buffer, q: typeo.lay.Para, m: typeo.spell.Miss) -> bool {
+    !(b.typed_at == b.caret && b.anchor == b.caret && b.caret >= q.at + m.from && b.caret <= q.at + m.to)
+}
+
+/// A number that changes whenever this row would look different.
+pub fn row_key(q: typeo.lay.Para, r: u64, b: typeo.edit.Buffer, look: Look, width: f32) -> u64 {
+    let row: view typeo.lay.Row = q.rows[r]
+    let h: u64 = 14695981039346656037
+    h = stir(h, (row.size * 64.0).to_u64())
+    h = stir(h, (row.h * 64.0).to_u64())
+    h = stir(h, (width * 8.0).to_u64())
+    h = stir(h, match q.kind { .Bullet => 1, .Task { done } => if done { 3 } else { 2 }, .Quote => 4, .Rule => 5, .Heading { level } => 10 + level, .Number => 30 + q.body, .Code => 6, .Fence => 7, _ => 0 })
+    h = stir(h, if r == 0 { q.indent + 1 } else { 0 })
+    h = stir(h, (if q.open { 1 } else { 0 }) + (if q.pics.is_empty() { 0 } else { 2 }))
+    for m in q.bad { if m.to > row.from && m.from < row.to && missed(b, q, m) { h = stir(h, m.from * 65536 + m.to) } }
+    for g in row.glyphs {
+        h = stir(h, g.gid * 256 + g.face.to_u64())
+        h = stir(h, ((g.x + 64.0) * 16.0).to_u64() * 65536 + g.flags.to_u64())
+        if !b.heavy.is_empty() { h = stir(h, (b.load_at(q.at + g.at) * 8.0).to_u64()) }
+    }
+    // Dry ink adds nothing, so a row keeps its number when ink somewhere else dries.
+    if !touched(b, q.at, q.at + q.text.len()) { return h }
+    for g in row.glyphs { let wet = wetness(b, q.at + g.at); if wet < 1.0 { h = stir(h, g.at * 32 + (wet * RUN_STEPS).to_u64()) } }
+    if q.kind is .Task { done: true } { let wet = wetness(b, q.at + q.indent + 3); if wet < 1.0 { h = stir(h, (wet * RUN_STEPS).to_u64()) } }
+    h
+}
+
+priv fn rough(n: u64) -> f32 { ((n * 2654435761) % 4096).to_f32() / 4096.0 }
+
+/// A hand-drawn box: an outer ring with its middle cut out.
+priv fn box_shape(side: f32, line: f32) -> typeo.font.Bitmap {
+    let e: Vec<typeo.font.Edge> = []
+    let c = side * 0.05
+    let s = side
+    typeo.font.ring([(c, 0.0), (s - c, 0.4), (s, c), (s - 0.5, s - c), (s - c, s), (c, s - 0.4), (0.0, s - c), (0.4, c)], mut e)
+    let i = line
+    let j = side - line
+    let k = c * 0.75
+    typeo.font.ring([(i + k, i), (i, i + k), (i, j - k), (i + k, j), (j - k, j), (j, j - k), (j, i + k), (j - k, i)], mut e)
+    typeo.font.fill(e)
+}
+
+/// A tick made in two strokes, thicker where the pen turns.
+priv fn tick_shape(s: f32) -> typeo.font.Bitmap {
+    let e: Vec<typeo.font.Edge> = []
+    typeo.font.ring([(s * 0.16, s * 0.52), (s * 0.27, s * 0.42), (s * 0.45, s * 0.66), (s * 1.02, s * (0.0 - 0.16)), (s * 1.12, s * (0.0 - 0.08)), (s * 0.50, s * 0.92), (s * 0.40, s * 0.92)], mut e)
+    typeo.font.fill(e)
+}
+
+priv fn dot_shape(r: f32) -> typeo.font.Bitmap {
+    let e: Vec<typeo.font.Edge> = []
+    let pts: Vec<(f32, f32)> = []
+    for i in 0..20u64 {
+        let a = i.to_f32() * 0.314159
+        pts.push((r + r * std.f32.cos(a), r + r * std.f32.sin(a)))
+    }
+    typeo.font.ring(pts.view_of(), mut e)
+    typeo.font.fill(e)
+}
+
+/// Where a task's checkbox sits on its first row: left edge, top edge and side, in points.
+pub fn check_box(q: typeo.lay.Para, size: f32) -> (f32, f32, f32) {
+    let side = size * 0.86
+    let row: view typeo.lay.Row = q.rows[0]
+    (row.x - size * 1.36, row.base - size * 0.78, side)
+}
+
+@derive(Copy)
+pub struct Dims { w: u64, h: u64 }
+
+/// Specks thrown by a pen that moves too fast. The same letter always throws the same specks.
+priv fn Press.spit(mut p: Press, x0: i64, x1: i64, base: i64, px: f32, load: f32, seed: u64) {
+    for i in 0..2u64 {
+        let luck = rough(seed * 5 + i * 977)
+        if luck > (load - 0.5) * 0.30 { continue }
+        let r = px * (0.022 + 0.050 * rough(seed * 11 + i * 311) * load)
+        let e = dot_shape(r)
+        let x = x0 + ((x1 - x0).to_f32() * (rough(seed * 3 + i * 53) * 2.4 - 0.7)).to_i64()
+        // Only above or below the letters, where a speck cannot be read as a period.
+        let up = rough(seed * 7 + i * 131)
+        let y = base - (px * (if up > 0.4 { 0.86 + 0.22 * up } else { 0.0 - 0.30 - 0.25 * up })).to_i64()
+        p.sheet.stamp(e, x + e.left, y + e.top, 0.36)
+    }
+}
+
+/// Inks row `r` of a paragraph into `out` as straight-alpha RGBA.
+pub fn Press.row(mut p: Press, t: typeo.lay.Type, q: typeo.lay.Para, r: u64, b: typeo.edit.Buffer, look: Look, width: f32, mut out: Vec<u8>) -> Dims {
+    let row: view typeo.lay.Row = q.rows[r]
+    let k = look.scale
+    // A short row makes a short strip. The blank margin past the last letter is as wide as ever.
+    let long = if row.end < width && !(q.kind is .Rule) { row.end } else { width }
+    let w = ((long + PAD * 2.0) * k).to_u64()
+    let h = std.f32.ceil(row.h * k).to_u64()
+    p.sheet.reset(w, h)
+    let base = (row.base * k + 0.5).to_i64()
+    // Ink on headings runs further, but not in proportion, or large type would close up.
+    let full = look.bleed * THIRST * RUN_SHARE * std.f32.sqrt(row.size * 18.0) * k
+    let grain_at = 0u64
+    let done = q.kind is .Task { done: true }
+    let fresh = touched(b, q.at, q.at + q.text.len())
+    // Sizes and scripts a person no longer uses must not stay forever.
+    if p.shots.len() > MOST_SHOTS { p.shots.clear(); p.known = Map.new() }
+
+    for g in row.glyphs {
+        grain_at = (grain_at * 31 + g.gid + 7) % 1_000_003
+        if g.w <= 0.0 && g.gid == 0 { continue }
+        let x0 = ((g.x + PAD) * k).to_i64()
+        let x1 = ((g.x + g.w + PAD) * k).to_i64()
+        let pen = (g.flags >> typeo.mark.PEN_SHIFT).to_u64()
+        let tone: u8 = if g.flags & typeo.mark.PEN != 0 { if pen == 0 || pen == 3 { ON_RED } else { ON_LIGHT } }
+            else if g.flags & typeo.mark.SYNTAX != 0 { FAINT }
+            else if g.flags & typeo.mark.PICTURE != 0 && !q.pics.is_empty() { SOFT }
+            else if done { DONE }
+            else if q.kind is .Heading { level: 1 } { RED }
+            else if g.flags & (typeo.mark.TAG | typeo.mark.LINK) != 0 { RED_TEXT }
+            else if q.kind is .Code || g.flags & typeo.mark.CODE != 0 { STRAW }
+            else if q.kind is .Quote { SOFT }
+            else if q.kind is .Number && g.at < q.body { SOFT }
+            else { INK }
+        p.sheet.shade(x0 - 1, x1 + 1, tone)
+        let wet = if fresh { wetness(b, q.at + g.at) } else { 1.0 }
+        // It lands blood red, holds for a moment, then dries to its own color.
+        if tone != ON_RED && tone != ON_LIGHT { p.sheet.dampen(x0 - 1, x1 + 1, if wet < 0.35 { 1.0 } else { (1.0 - wet) / 0.65 }) }
+        let extra = b.load_at(q.at + g.at)
+        let run = full * (0.12 + 0.88 * wet) * (1.0 + 1.5 * extra)
+        let reach = (full * 2.0 * (1.0 + extra) + 2.0).to_i64()
+        p.sheet.wet(x0 - reach, x1 + reach, run)
+        if extra > 0.0 {
+            p.sheet.flood(x0 - 2, x1 + 2, extra)
+            p.spit(x0, x1, base, row.size * k, extra, q.at + g.at * 13 + g.gid)
+        }
+        if g.face != typeo.lay.EMOJI {
+            let aside = g.at < q.body && typeo.lay.hung(q.kind)
+            let body: f32 = match q.kind { .Heading { level } => row.size / typeo.lay.heading_scale(level), _ => row.size }
+            let px = (if aside { body * typeo.lay.HUNG } else { row.size }) * k
+            let at = p.shot(t, g.face, g.gid, px)
+            // No two letters take quite the same amount of ink.
+            let load = 0.90 + 0.10 * rough(g.at + g.gid * 7)
+            let left = ((g.x + PAD) * k + 0.5).to_i64()
+            let shot: view typeo.font.Bitmap = p.shots[at]
+            p.sheet.stamp(shot, left + shot.left, base + shot.top, load)
+        }
+        let thick = std.f32.ceil(row.size * k * 0.055).to_i64()
+        if g.flags & typeo.mark.STRIKE != 0 && g.flags & typeo.mark.SYNTAX == 0 {
+            let y = base - (row.size * k * 0.26).to_i64() + (rough(g.at) * 1.4).to_i64()
+            p.sheet.bar(x0 - 1, x1 + 1, y, y + thick, 0.92)
+        }
+        if g.flags & typeo.mark.LINK != 0 && g.flags & typeo.mark.SYNTAX == 0 && !(g.flags & typeo.mark.PICTURE != 0 && !q.pics.is_empty()) {
+            let y = base + (row.size * k * 0.14).to_i64()
+            p.sheet.bar(x0, x1, y, y + thick, 0.75)
+        }
+    }
+
+    if q.kind is .Rule {
+        let mid = (h / 2).to_i64()
+        let from = ((width * 0.5 - 60.0 + PAD) * k).to_i64()
+        let until = ((width * 0.5 + 60.0 + PAD) * k).to_i64()
+        p.sheet.reset(w, h)
+        p.sheet.bar(from, until, mid, mid + (1.4 * k).to_i64(), 0.9)
+        p.sheet.wet(0, w.to_i64(), full * 1.2)
+    }
+    if q.kind is .Quote {
+        let x = (PAD * k).to_i64()
+        p.sheet.bar(x, x + (2.6 * k).to_i64(), 0, h.to_i64(), 0.95)
+        p.sheet.shade(x - 8, x + 16, RED)
+        p.sheet.wet(x - 12, x + 20, full)
+    }
+    if r == 0 {
+        let size = row.size
+        if q.kind is .Bullet {
+            let e: Vec<typeo.font.Edge> = []
+            let side = size * 0.42 * k
+            typeo.font.ring([(0.0, 0.0), (side * 0.78, side * 0.5), (0.0, side)], mut e)
+            let x = ((row.x - size * 1.06 + PAD) * k).to_i64()
+            p.sheet.stamp(typeo.font.fill(e), x, base - (size * 0.56 * k).to_i64(), 1.0)
+            p.sheet.shade(x - 10, x + 20, RED)
+            p.sheet.wet(x - 10, x + 20, full * 1.3)
+        }
+        if q.kind is .Task { done: ticked } {
+            let (bx, by, side) = check_box(q, size)
+            let x = ((bx + PAD) * k).to_i64()
+            let y = (by * k).to_i64()
+            let until = x + (side * k).to_i64() + 14
+            if ticked {
+                let tick = tick_shape(side * k * 0.9)
+                p.sheet.stamp(tick, x + (side * k * 0.05).to_i64() + tick.left, y + (side * k * 0.05).to_i64() + tick.top, 1.0)
+                p.sheet.shade(x - 8, until, ON_RED)
+                p.sheet.wet(x - 8, until, full * 0.4)
+            } else {
+                p.sheet.stamp(box_shape(side * k, 1.5 * k), x, y, 0.95)
+                p.sheet.shade(x - 8, until, SOFT)
+                p.sheet.wet(x - 8, until, full * 0.5)
+            }
+        }
+    }
+
+    let oy = grain_at % typeo.ink.TILE
+    p.sheet.soak(p.grain, look.flow(), 0, oy, mut out)
+    let skin = typeo.skin.of(look.dark)
+    if r == 0 { if q.kind is .Task { done: true } {
+        let (bx, by, side) = check_box(q, row.size)
+        let grow = 1.0 + 2.5 * (1.0 - wetness(b, q.at + q.indent + 3))
+        let x = (bx + PAD) * k
+        typeo.ink.tear(mut out, w, h, p.grain, skin.red, x, x + side * k, by * k, (by + side) * k, grow * k, 40, oy)
+    } }
+
+    // Join neighboring glyphs that share a pen into one stroke.
+    let i: u64 = 0
+    let gs: view Vec<typeo.lay.Glyph> = row.glyphs
+    while i < gs.len() {
+        if gs[i].flags & typeo.mark.PEN == 0 { i += 1; continue }
+        let pen = (gs[i].flags >> typeo.mark.PEN_SHIFT).to_u64()
+        let j = i
+        while j < gs.len() && gs[j].flags & typeo.mark.PEN != 0 && (gs[j].flags >> typeo.mark.PEN_SHIFT).to_u64() == pen { j += 1 }
+        let x0 = (gs[i].x + PAD - 3.5) * k
+        // Stop short of a comma or period that follows directly.
+        let tight = j < gs.len() && q.text.byte(gs[j].at) != ' '
+        let x1 = (gs[j - 1].x + gs[j - 1].w + PAD + (if tight { 0.5 } else { 3.5 })) * k
+        let tall: f32 = if q.kind is .Heading { level: 1 } { 0.88 } else { 0.92 }
+        let y0 = (row.base - row.size * tall) * k
+        let y1 = (row.base + row.size * (if q.kind is .Heading { level: 1 } { 0.1 } else { 0.32 })) * k
+        if x1 > x0 + 8.0 * k { typeo.ink.tear(mut out, w, h, p.grain, typeo.skin.pen(skin, pen), x0, x1, y0, y1, 1.5 * k, gs[i].at & 511, oy) }
+        i = j
+    }
+    for m in q.bad {
+        if m.to <= row.from || m.from >= row.to || !missed(b, q, m) { continue }
+        if row.extent(m.from, m.to) is .Some(e) { let (x0, x1) = e; pencil(mut out, w, h, p.grain, skin.red, (x0 + PAD) * k, (x1 + PAD) * k, (row.base + row.size * 0.27) * k, k, oy) }
+    }
+    Dims { w, h }
+}
+
+/// The wavy line a teacher draws under a misspelled word. It is pencil and not ink, so it stays on top
+/// of the paper and catches only the high parts of its grain.
+priv fn pencil(mut out: Vec<u8>, w: u64, h: u64, g: typeo.ink.Grain, color: typeo.ink.Rgb, x0: f32, x1: f32, mid: f32, k: f32, oy: u64) {
+    let from = if x0 < 0.0 { 0 } else { x0.to_u64() }
+    for x in from..(if x1.to_u64() + 1 < w { x1.to_u64() + 1 } else { w }) {
+        let along = (x.to_f32() - x0) / k
+        // Each wave is a little taller or shorter than the one before.
+        let tall = 1.05 + 0.55 * rough((along / 5.6).to_u64() + from * 3)
+        let y = mid + std.f32.sin(along * 1.122) * tall * k
+        let half = (0.62 + 0.16 * std.f32.sin(along * 0.31)) * k
+        let top = y - half - 1.0
+        for row in (if top < 0.0 { 0 } else { top.to_u64() })..(if (y + half).to_u64() + 2 < h { (y + half).to_u64() + 2 } else { h }) {
+            let off = half + 0.5 - (row.to_f32() + 0.5 - y).abs()
+            if off <= 0.0 { continue }
+            let bite = 0.86 + g.mottle[((row * 2 + oy) & 511) * typeo.ink.TILE + ((x * 2) & 511)] * 1.1
+            let c = (if off > 1.0 { 1.0 } else { off }) * (if bite > 1.0 { 1.0 } else if bite < 0.3 { 0.3 } else { bite })
+            let at = (row * w + x) * 4
+            let under = out[at + 3].to_f32() / 255.0 * (1.0 - c)
+            let all = c + under
+            for n in 0..3u64 {
+                let ink = if n == 0 { color.r } else if n == 1 { color.g } else { color.b }
+                out[at + n] = ((ink.to_f32() * c + out[at + n].to_f32() * under) / all + 0.5).to_u8()
+            }
+            out[at + 3] = (all * 255.0 + 0.5).to_u8()
+        }
+    }
+}
+
+/// A torn label on its own, for buttons and marks in the window. Sizes are in pixels.
+pub fn Press.label(mut p: Press, w: u64, h: u64, color: typeo.ink.Rgb, ragged: f32, seed: u64, mut out: Vec<u8>) {
+    out.clear()
+    for _ in 0..(w * h * 4) { out.push(0) }
+    let edge = ragged * 1.6
+    typeo.ink.tear(mut out, w, h, p.grain, color, edge, w.to_f32() - edge, edge, h.to_f32() - edge, ragged, (seed * 67) & 511, (seed * 131) & 511)
+}
+
+/// A torn piece of paper with a thin inked edge, for panels to lie on.
+pub fn Press.scrap(mut p: Press, w: u64, h: u64, stock: typeo.ink.Stock, edge: typeo.ink.Rgb, k: f32, seed: u64, mut out: Vec<u8>) {
+    out.clear()
+    out.reserve(w * h * 4)
+    for _ in 0..(w * h * 4) { out.push(0) }
+    let ragged = 1.1 * k
+    let ox = (seed * 67) & 511
+    let oy = (seed * 131) & 511
+    let at = ragged * 1.6
+    let (r, b) = (w.to_f32() - at, h.to_f32() - at)
+    // Both layers tear along the same fibers, so the edge is one even line.
+    typeo.ink.tear(mut out, w, h, p.grain, stock.base, at + k, r - k, at + k, b - k, ragged, ox, oy)
+    // The same paper as the page, in the panel's own shade.
+    let tile = p.grain.paper(stock)
+    for y in 0..h {
+        for x in 0..w {
+            let to = (y * w + x) * 4
+            if out[to + 3] == 0 { continue }
+            let from = ((y & 511) * typeo.ink.TILE + (x & 511)) * 4
+            for c in 0..3u64 { out[to + c] = tile[from + c] }
+        }
+    }
+    typeo.ink.tear(mut out, w, h, p.grain, edge, at, r, at, b, ragged, ox, oy)
+}
+
+/// The box of a to-do, on its own piece of paper `side` pixels square.
+pub fn Press.box_mark(mut p: Press, look: Look, side: u64, box: f32, on: bool, mut out: Vec<u8>) {
+    let k = look.scale
+    let at = (side.to_f32() - box) * 0.5
+    let (x, y) = (at.to_i64(), at.to_i64())
+    p.sheet.reset(side, side)
+    if on {
+        let tick = tick_shape(box * 0.9)
+        let nudge = (box * 0.05).to_i64()
+        p.sheet.stamp(tick, x + nudge + tick.left, y + nudge + tick.top, 1.0)
+    } else { p.sheet.stamp(box_shape(box, 1.5 * k), x, y, 0.95) }
+    p.sheet.shade(0, side.to_i64(), if on { ON_RED } else { SOFT })
+    p.sheet.wet(0, side.to_i64(), (0.35 + 0.5 * look.bleed) * k)
+    p.sheet.soak(p.grain, look.flow(), 40, 90, mut out)
+    if on { typeo.ink.tear(mut out, side, side, p.grain, typeo.skin.of(look.dark).red, at, at + box, at, at + box, k, 40, 90) }
+}
+
+/// A slider drawn with a pen: a faint line, a red stroke up to `at`, and a blot where the pen rests.
+pub fn Press.track(mut p: Press, look: Look, w: u64, h: u64, pad: f32, at: f32, seed: u64, mut out: Vec<u8>) {
+    let k = look.scale
+    let mid = h.to_f32() * 0.5
+    let until = w.to_f32() - pad
+    p.sheet.reset(w, h)
+    let x = 1.5 * k
+    let n: u64 = seed * 40
+    while x < until {
+        let next = if x + 9.0 * k > until { until } else { x + 9.0 * k }
+        // A hand never draws quite straight, and the heavier stroke lies on the red side.
+        let (y0, y1) = (mid + (rough(n) - 0.5) * 1.1 * k, mid + (rough(n + 1) - 0.5) * 1.1 * k)
+        let (t0, t1) = if x < at { ((1.3 + 0.5 * rough(n + 7)) * k, (1.3 + 0.5 * rough(n + 8)) * k) } else { ((0.55 + 0.25 * rough(n + 7)) * k, (0.55 + 0.25 * rough(n + 8)) * k) }
+        let e: Vec<typeo.font.Edge> = []
+        typeo.font.ring([(x, y0 - t0), (next, y1 - t1), (next, y1 + t1), (x, y0 + t0)], mut e)
+        let b = typeo.font.fill(e)
+        p.sheet.stamp(b, b.left, b.top, 1.0)
+        x = next
+        n += 1
+    }
+    let r = 4.6 * k
+    p.sheet.stamp(dot_shape(r), (at - r).to_i64(), (mid - r).to_i64(), 1.0)
+    let s = r * 0.62
+    p.sheet.stamp(dot_shape(s), (at + r * 0.45 - s).to_i64(), (mid + r * 0.55 - s).to_i64(), 1.0)
+    p.sheet.stamp(dot_shape(s), (at - r * 0.70 - s).to_i64(), (mid - r * 0.25 - s).to_i64(), 1.0)
+    let edge = (at + r * 1.9).to_i64()
+    p.sheet.shade(0, edge, RED)
+    p.sheet.shade(edge, w.to_i64(), FAINT)
+    p.sheet.wet(0, w.to_i64(), (0.3 + 0.4 * look.bleed) * k)
+    p.sheet.wet((at - r * 2.2).to_i64(), edge, (0.8 + 1.4 * look.bleed) * k)
+    p.sheet.soak(p.grain, look.flow(), 0, (seed * 91 + 23) & 511, mut out)
+}
+
+/// Prints one line in the poster face. Sizes are in pixels.
+pub fn Press.poster(mut p: Press, t: typeo.lay.Type, text: str, px: f32, color: typeo.ink.Rgb, look: Look, mut out: Vec<u8>) -> Dims {
+    let width: f32 = px * 0.8
+    for ch in text.chars() { let f = t.face(typeo.lay.POSTER); width += (f.advance(f.glyph(ch)) + 0.012) * px }
+    let w = (width + 8.0).to_u64()
+    let h = (px * 1.04).to_u64()
+    p.sheet.reset(w, h)
+    let base = (px * 0.92).to_i64()
+    p.sheet.stamp(drop_shape(px * 0.6, px * 0.84), 2, base - (px * 0.82).to_i64(), 1.0)
+    let x = px * 0.72
+    for ch in text.chars() {
+        let f = t.face(typeo.lay.POSTER)
+        let gid = f.glyph(ch)
+        let step = (f.advance(gid) + 0.012) * px
+        let at = p.shot(t, typeo.lay.POSTER, gid, px)
+        let shot: view typeo.font.Bitmap = p.shots[at]
+        p.sheet.stamp(shot, x.to_i64() + shot.left, base + shot.top, 1.0)
+        x += step
+    }
+    p.sheet.wet(0, w.to_i64(), px * 0.028)
+    let flow = look.flow()
+    flow.inks[0] = color
+    p.sheet.soak(p.grain, flow, 9, 60, mut out)
+    Dims { w, h }
+}
+
+/// A drop of blood, `w` by `h` pixels.
+pub fn drop_shape(w: f32, h: f32) -> typeo.font.Bitmap {
+    let e: Vec<typeo.font.Edge> = []
+    let pts: Vec<(f32, f32)> = []
+    let r = w * 0.5
+    let cy = h - r
+    // The round belly, then straight shoulders up to the point.
+    for i in 0..=36u64 {
+        let a = 0.0 - 0.42 + i.to_f32() * (3.14159 + 0.84) / 36.0
+        pts.push((r + r * std.f32.cos(a), cy + r * std.f32.sin(a)))
+    }
+    pts.push((r * 0.93, h * 0.03))
+    pts.push((r, 0.0))
+    pts.push((r * 1.07, h * 0.03))
+    typeo.font.ring(pts.view_of(), mut e)
+    typeo.font.fill(e)
+}
+
+/// The blot that grows when the pen rests on the page. `grown` runs from 0 to 1.
+pub fn Press.blot(mut p: Press, look: Look, grown: f32, mut out: Vec<u8>) -> Dims {
+    let side = (72.0 * look.scale).to_u64()
+    p.sheet.reset(side, side)
+    let r = (1.5 + grown * 8.5) * look.scale
+    let mid = side.to_f32() * 0.5
+    p.sheet.stamp(dot_shape(r), (mid - r).to_i64(), (mid - r).to_i64(), 1.0)
+    // Smaller drops gather off center, so it is never a perfect circle.
+    let s = r * 0.55
+    p.sheet.stamp(dot_shape(s), (mid + r * 0.45 - s).to_i64(), (mid + r * 0.5 - s).to_i64(), 1.0)
+    p.sheet.stamp(dot_shape(s), (mid - r * 0.8 - s).to_i64(), (mid + r * 0.2 - s).to_i64(), 1.0)
+    p.sheet.wet(0, side.to_i64(), (1.0 + grown * 5.0) * look.scale)
+    let flow = look.flow()
+    flow.inks[0] = flow.fresh
+    flow.bleed = 1.0
+    p.sheet.soak(p.grain, flow, 131, 77, mut out)
+    Dims { w: side, h: side }
+}

@@ -1,0 +1,248 @@
+/// The toolbar's pictures. They are drawn as plain shapes and printed with the same ink as the
+/// page, so their edges are as rough as the letters.
+namespace typeo.icon
+
+@derive(Copy, Eq)
+pub enum Icon { Side, Head, Bold, Italic, Strike, Code, Link, Picture, Bullets, Numbers, Tasks, Quote, Indent, Outdent, Find, Ink, More, New }
+
+pub fn all() -> [Icon; 18] { [.Side, .Head, .Bold, .Italic, .Strike, .Code, .Link, .Picture, .Bullets, .Numbers, .Tasks, .Quote, .Indent, .Outdent, .Find, .Ink, .More, .New] }
+
+/// Where a picture stands in `all`.
+pub fn slot(i: Icon) -> u64 {
+    let list = all()
+    for n in 0..list.len() { if list[n] == i { return n } }
+    0
+}
+
+/// Every picture is drawn on a square this wide.
+pub const GRID: f32 = 20.0
+
+priv fn stroke(mut out: Vec<Vec<(f32, f32)>>, x0: f32, y0: f32, x1: f32, y1: f32, w: f32) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len <= 0.0 { return }
+    let nx = 0.0 - dy / len * w * 0.5
+    let ny = dx / len * w * 0.5
+    out.push([(x0 + nx, y0 + ny), (x1 + nx, y1 + ny), (x1 - nx, y1 - ny), (x0 - nx, y0 - ny)])
+}
+
+priv fn lines(mut out: Vec<Vec<(f32, f32)>>, from: f32) { for y in [4.5f32, 10.0, 15.5] { stroke(mut out, from, y, 18.0, y, 1.9) } }
+
+/// The letter in a picture, its face, and how much heavier than that face it is drawn.
+priv fn letter(i: Icon) -> Option<(u32, u8, f32)> {
+    match i {
+        .Bold => .Some(('B', typeo.lay.REGULAR, 0.8))
+        .Italic => .Some(('I', typeo.lay.ITALIC_FACE, 1.0))
+        .Strike => .Some(('S', typeo.lay.REGULAR, 0.0))
+        _ => .None
+    }
+}
+
+priv fn shapes(i: Icon) -> Vec<Vec<(f32, f32)>> {
+    let o: Vec<Vec<(f32, f32)>> = []
+    match i {
+        .Bold | .Italic => {}
+        // Drawn by hand: the gaps in the letter of the bold face are too narrow for ink this wet.
+        .Head => { stroke(mut o, 6.6, 3.9, 6.6, 16.6, 2.4); stroke(mut o, 13.4, 3.9, 13.4, 16.6, 2.4); stroke(mut o, 6.6, 10.1, 13.4, 10.1, 2.1) }
+        .Strike => stroke(mut o, 3.0, 10.6, 17.0, 10.6, 1.9)
+        .Side => {
+            stroke(mut o, 2.0, 4.0, 18.0, 4.0, 1.7); stroke(mut o, 2.0, 16.0, 18.0, 16.0, 1.7)
+            stroke(mut o, 2.8, 4.0, 2.8, 16.0, 1.7); stroke(mut o, 17.2, 4.0, 17.2, 16.0, 1.7)
+            o.push([(3.0, 4.0), (8.0, 4.0), (8.0, 16.0), (3.0, 16.0)])
+        }
+        .Code => {
+            stroke(mut o, 7.0, 4.3, 2.5, 10.4, 2.6); stroke(mut o, 2.5, 9.6, 7.0, 15.7, 2.6)
+            stroke(mut o, 13.0, 4.3, 17.5, 10.4, 2.6); stroke(mut o, 17.5, 9.6, 13.0, 15.7, 2.6)
+        }
+        .Link => {
+            // Two links of a chain on the diagonal. Each is open where the other passes through it.
+            for way in [1.0f32, 0.0 - 1.0] {
+                let last = (0.0f32, 0.0f32)
+                for n in 0..=11u64 {
+                    // Along the chain and across it: an arm, half a circle, and the other arm.
+                    let a = (n.to_f32() - 1.0) * 0.349066 - 1.570796
+                    let (along, across) = if n == 0 { (2.2f32, 0.0f32 - 3.7) } else if n == 11 { (2.2f32, 3.7f32) } else { (4.9 + 3.7 * std.f32.cos(a), 3.7 * std.f32.sin(a)) }
+                    let x = 10.0 + (along + across) * 0.7071 * way
+                    let y = 10.0 + (across - along) * 0.7071 * way
+                    if n > 0 { let (lx, ly) = last; stroke(mut o, lx, ly, x, y, 1.9) }
+                    last = (x, y)
+                }
+            }
+            stroke(mut o, 7.4, 12.6, 12.6, 7.4, 1.8)
+        }
+        .Picture => {
+            stroke(mut o, 1.6, 3.8, 18.4, 3.8, 1.7); stroke(mut o, 1.6, 16.2, 18.4, 16.2, 1.7)
+            stroke(mut o, 2.4, 3.8, 2.4, 16.2, 1.7); stroke(mut o, 17.6, 3.8, 17.6, 16.2, 1.7)
+            o.push([(4.6, 14.2), (8.2, 8.2), (10.8, 11.6), (12.4, 9.8), (15.4, 14.2)])
+            o.push([(13.6, 5.7), (15.3, 7.2), (13.6, 8.7), (12.0, 7.2)])
+        }
+        .Bullets => {
+            lines(mut o, 8.0)
+            for y in [4.5f32, 10.0, 15.5] { o.push([(2.0, y - 2.2), (5.6, y), (2.0, y + 2.2)]) }
+        }
+        .Numbers => lines(mut o, 8.0)
+        .Tasks => {
+            stroke(mut o, 3.0, 4.0, 13.0, 4.0, 1.8); stroke(mut o, 3.8, 4.0, 3.8, 17.0, 1.8)
+            stroke(mut o, 3.0, 16.2, 16.0, 16.2, 1.8); stroke(mut o, 15.2, 11.0, 15.2, 16.2, 1.8)
+            stroke(mut o, 7.0, 9.0, 10.4, 12.8, 2.1); stroke(mut o, 9.6, 12.8, 17.6, 3.4, 2.1)
+        }
+        .Quote => { o.push([(2.0, 2.6), (4.8, 2.6), (4.8, 17.4), (2.0, 17.4)]); lines(mut o, 8.0) }
+        .Indent => {
+            stroke(mut o, 2.0, 3.3, 18.0, 3.3, 1.8); stroke(mut o, 2.0, 16.7, 18.0, 16.7, 1.8)
+            stroke(mut o, 9.0, 7.7, 18.0, 7.7, 1.8); stroke(mut o, 9.0, 12.3, 18.0, 12.3, 1.8)
+            o.push([(2.0, 6.6), (6.6, 10.0), (2.0, 13.4)])
+        }
+        .Outdent => {
+            stroke(mut o, 2.0, 3.3, 18.0, 3.3, 1.8); stroke(mut o, 2.0, 16.7, 18.0, 16.7, 1.8)
+            stroke(mut o, 9.0, 7.7, 18.0, 7.7, 1.8); stroke(mut o, 9.0, 12.3, 18.0, 12.3, 1.8)
+            o.push([(6.6, 6.6), (2.0, 10.0), (6.6, 13.4)])
+        }
+        .Find => {
+            for k in 0..16u64 {
+                let a = k.to_f32() * 0.392699
+                let b = a + 0.45
+                stroke(mut o, 8.4 + 5.4 * std.f32.cos(a), 8.4 + 5.4 * std.f32.sin(a), 8.4 + 5.4 * std.f32.cos(b), 8.4 + 5.4 * std.f32.sin(b), 1.9)
+            }
+            stroke(mut o, 12.2, 12.2, 17.6, 17.6, 2.5)
+        }
+        .Ink => {}
+        .More => for x in [2.6f32, 8.4, 14.2] { o.push([(x, 8.4), (x + 3.4, 8.4), (x + 3.4, 11.8), (x, 11.8)]) }
+        .New => { stroke(mut o, 10.0, 3.0, 10.0, 17.0, 2.6); stroke(mut o, 3.0, 10.0, 17.0, 10.0, 2.6) }
+    }
+    o
+}
+
+/// How wet a picture is. `run` is how far its ink has spread, as a share of its resting spread,
+/// and `fresh` is how much of the wet red still shows, from 0 to 1.
+@derive(Copy)
+pub struct Wet { run: f32, fresh: f32 }
+
+/// Blank paper around a picture, in points, so its ink can run past the edge.
+pub const PAD: f32 = 4.0
+
+/// Prints a picture `side` pixels square, with blank paper of `pad` pixels on every side.
+pub fn print(mut p: typeo.page.Press, t: typeo.lay.Type, i: Icon, side: f32, pad: f32, color: typeo.ink.Rgb, look: typeo.page.Look, wet: Wet, mut out: Vec<u8>) -> typeo.page.Dims {
+    let k = side / GRID
+    let w = (side + pad * 2.0 + 0.01).to_u64()
+    p.sheet.reset(w, w)
+    for s in shapes(i) {
+        let e: Vec<typeo.font.Edge> = []
+        let pts: Vec<(f32, f32)> = []
+        for q in s { let (x, y) = q; pts.push((x * k + pad, y * k + pad)) }
+        typeo.font.ring(pts.view_of(), mut e)
+        let b = typeo.font.fill(e)
+        p.sheet.stamp(b, b.left, b.top, 1.0)
+    }
+    if letter(i) is .Some(l) { let (c, face, more) = l; put(mut p, t, c, face, 10.0 * k + pad, 16.6 * k + pad, 17.5 * k, more * k) }
+    if i is .Numbers {
+        put(mut p, t, '1', typeo.lay.BOLD_FACE, 3.8 * k + pad, 8.2 * k + pad, 8.6 * k, 0.0)
+        put(mut p, t, '2', typeo.lay.BOLD_FACE, 3.8 * k + pad, 17.6 * k + pad, 8.6 * k, 0.0)
+    }
+    if i is .Ink {
+        let b = typeo.page.drop_shape(12.5 * k, 17.0 * k)
+        p.sheet.stamp(b, (3.8 * k + pad).to_i64(), (1.4 * k + pad).to_i64(), 1.0)
+    }
+    // The bleed setting moves the ink as it does in text. It never reaches zero, so a picture is
+    // never clean, and it stops before the gaps inside a picture fill up.
+    let run = (0.38 + 0.44 * look.bleed) * wet.run
+    p.sheet.wet(0, w.to_i64(), (if run > 1.0 { 1.0 } else { run }) * side / 18.0)
+    p.sheet.dampen(0, w.to_i64(), wet.fresh)
+    let flow = look.flow()
+    flow.inks[0] = color
+    // Fresh ink also swells a little more, and more of its water runs ahead.
+    flow.thirst = 1.25 + 0.4 * wet.fresh
+    flow.bleed = look.bleed + (1.0 - look.bleed) * 0.4 * wet.fresh
+    // Each picture lies on its own piece of paper, so no two have the same edge.
+    let ox = (slot(i) * 61 + 17) & 511
+    let oy = (slot(i) * 37 + 211) & 511
+    p.sheet.soak(p.grain, flow, ox, oy, mut out)
+    settle(p, ox, oy, (side / 18.0 + 0.5).to_u64(), mut out)
+    typeo.page.Dims { w, h: w }
+}
+
+/// Thins the pigment inside a stroke and leaves it at the rim, as on big letters. Strokes this
+/// thin are all rim to `Sheet.soak`.
+priv fn settle(p: typeo.page.Press, ox: u64, oy: u64, reach: u64, mut out: Vec<u8>) {
+    let w = p.sheet.w
+    for y in reach..(w - reach) {
+        for x in reach..(w - reach) {
+            let at = y * w + x
+            if out[at * 4 + 3] == 0 { continue }
+            let c: view Vec<f32> = p.sheet.cover
+            let core = c[at - reach] * c[at + reach] * c[at - reach * w] * c[at + reach * w]
+            let blotch = p.grain.mottle[((y * 2 + oy) & 511) * typeo.ink.TILE + ((x * 2 + ox) & 511)]
+            let keep = 1.0 - 0.17 * core + blotch * 0.42
+            let a = out[at * 4 + 3].to_f32() * (if keep > 1.0 { 1.0 } else if keep < 0.55 { 0.55 } else { keep })
+            out[at * 4 + 3] = (a + 0.5).to_u8()
+        }
+    }
+}
+
+/// Stamps a letter. `more` makes its strokes that many pixels thicker.
+priv fn put(mut p: typeo.page.Press, t: typeo.lay.Type, c: u32, face: u8, mid: f32, base: f32, px: f32, more: f32) {
+    let f = t.face(face)
+    let b = f.rasterize(f.glyph(c), px, 0.0)
+    let x = (mid - (b.w.to_f32() + more) * 0.5 + 0.5).to_i64()
+    for n in 0..=(more + 0.5).to_u64() { p.sheet.stamp(b, x + n.to_i64(), base.to_i64() + b.top, 1.0) }
+}
+
+/// Fresh ink on a used tool dries in this many steps. Each step is printed once.
+pub const STEPS: u64 = 7
+pub const DRY_NS: u64 = 640_000_000
+/// The step for the picture under the pointer, which is a little wetter than a dry one.
+pub const OVER: u64 = 99
+
+/// How wet a picture is at each step. 0 is dry and 1 has just been inked.
+pub fn stage(n: u64) -> Wet {
+    match n {
+        1 => Wet { run: 1.25, fresh: 1.0 }
+        2 => Wet { run: 1.6, fresh: 1.0 }
+        3 => Wet { run: 1.7, fresh: 0.9 }
+        4 => Wet { run: 1.55, fresh: 0.7 }
+        5 => Wet { run: 1.4, fresh: 0.46 }
+        6 => Wet { run: 1.25, fresh: 0.24 }
+        7 => Wet { run: 1.1, fresh: 0.08 }
+        OVER => Wet { run: 1.4, fresh: 0.0 }
+        _ => Wet { run: 1.0, fresh: 0.0 }
+    }
+}
+
+/// The color a picture dries to. Under the pointer it holds more ink.
+pub fn color(s: typeo.skin.Skin, hot: bool, wet: u64) -> typeo.ink.Rgb {
+    let dry = if hot { s.red } else { s.soft }
+    if wet != OVER { return dry }
+    let full = if hot { s.red_text } else { s.ink }
+    typeo.ink.Rgb { r: ((dry.r.to_u32() + full.r.to_u32()) / 2).to_u8(), g: ((dry.g.to_u32() + full.g.to_u32()) / 2).to_u8(), b: ((dry.b.to_u32() + full.b.to_u32()) / 2).to_u8() }
+}
+
+/// The step at `now_ns` of ink laid at `born_ns`. It spreads fast and dries slowly.
+pub fn step(born_ns: u64, now_ns: u64) -> u64 {
+    if born_ns == 0 || now_ns >= born_ns + DRY_NS { return 0 }
+    let left = 1.0 - (if now_ns > born_ns { now_ns - born_ns } else { 0 }).to_f32() / DRY_NS.to_f32()
+    let at = ((1.0 - left * std.f32.sqrt(left)) * STEPS.to_f32()).to_u64() + 1
+    if at > STEPS { STEPS } else { at }
+}
+
+/// The picture on the button that sends `msg`.
+pub fn used(msg: typeo.app.Msg) -> Option<Icon> {
+    match msg {
+        .Do { act } => match act {
+            .Bold => .Some(.Bold)
+            .Italic => .Some(.Italic)
+            .Strike => .Some(.Strike)
+            .Code => .Some(.Code)
+            .Link => .Some(.Link)
+            .Picture => .Some(.Picture)
+            .Block { to } => match to { .Bullet => .Some(.Bullets), .Number => .Some(.Numbers), .Task => .Some(.Tasks), .Quote => .Some(.Quote), _ => .None }
+            .Indent => .Some(.Indent)
+            .Outdent => .Some(.Outdent)
+            _ => .None
+        }
+        .Show { panel } => match panel { .Heading => .Some(.Head), .Ink => .Some(.Ink), .More => .Some(.More), _ => .None }
+        .Flip { which: .Sidebar } => .Some(.Side)
+        .OpenFind | .CloseFind => .Some(.Find)
+        .New => .Some(.New)
+        _ => .None
+    }
+}

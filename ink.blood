@@ -1,0 +1,465 @@
+/// Ink on paper. A glyph lands as a sharp wet shape. The paper pulls the ink outwards along its
+/// fibers, so the edge swells and feathers, a faint halo of water runs ahead of it, and the
+/// pigment settles unevenly in the middle.
+namespace typeo.ink
+
+/// Side of the square noise tiles. A power of two, so wrapping is a mask.
+pub const TILE: u64 = 512
+priv const MASK: u64 = 511
+
+@derive(Copy, Eq)
+pub struct Rgb { r: u8, g: u8, b: u8 }
+
+/// How a paper stock looks and how thirsty it is.
+@derive(Copy, Eq)
+pub struct Stock {
+    base: Rgb
+    /// Depth of the pressed texture, from 0 to 1.
+    tooth: f32
+    /// How far it lets ink run. Cotton rag is 1.
+    thirst: f32
+}
+
+/// The paper's fixed random character, shared by the page texture and the ink edge.
+pub struct Grain {
+    /// Fine fibers that the ink edge follows.
+    fiber: Vec<f32>
+    /// Slow blotches where the pigment pools.
+    mottle: Vec<f32>
+    /// Surface height, which lights the page.
+    relief: Vec<f32>
+}
+
+/// The ink's settings for one strip. `bleed` runs from 0 (dry) to 1 (soaked).
+@derive(Copy)
+pub struct Flow {
+    /// Ink by tone. The tone numbers are in `typeo.page`.
+    inks: [Rgb; 9]
+    /// How strong each tone is, from 0 to 1.
+    weights: [f32; 9]
+    /// Ink that has just landed, before it dries to its own color.
+    fresh: Rgb
+    bleed: f32
+    thirst: f32
+}
+
+pub fn Grain.new(seed: u32) -> Grain {
+    let fiber: Vec<f32> = Vec.with_capacity(TILE * TILE)
+    let mottle: Vec<f32> = Vec.with_capacity(TILE * TILE)
+    let relief: Vec<f32> = Vec.with_capacity(TILE * TILE)
+    for y in 0..TILE {
+        for x in 0..TILE {
+            let u = x.to_f32() / TILE.to_f32()
+            let v = y.to_f32() / TILE.to_f32()
+            // Bend the lattice first, so the fibers wander instead of lying on a grid.
+            let bx = noise.periodic_fbm2(u * 8.0, v * 8.0, 8, 8, 2, 0.5, seed + 11) * 0.09
+            let by = noise.periodic_fbm2(u * 8.0, v * 8.0, 8, 8, 2, 0.5, seed + 23) * 0.09
+            let along = noise.periodic_fbm2((u + bx) * 40.0, (v + by) * 128.0, 40, 128, 2, 0.6, seed + 37)
+            let across = noise.periodic_fbm2((u + by) * 128.0, (v + bx) * 48.0, 128, 48, 2, 0.6, seed + 41)
+            let speck = noise.periodic_perlin2(u * 210.0, v * 210.0, 210, 210, seed + 53)
+            let strand = if along.abs() > across.abs() { along } else { across }
+            fiber.push(strand * 0.95 + speck * 0.45)
+            mottle.push(noise.periodic_fbm2(u * 22.0, v * 22.0, 22, 22, 4, 0.62, seed + 67))
+            let pulp = noise.periodic_fbm2(u * 84.0, v * 96.0, 84, 96, 3, 0.7, seed + 71)
+            relief.push(pulp * 0.9 + strand * 0.22)
+        }
+    }
+    Grain { fiber: move fiber, mottle: move mottle, relief: move relief }
+}
+
+@inline(always)
+priv fn unit(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+
+@inline(always)
+priv fn smooth(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = unit((x - lo) / (hi - lo))
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline(always)
+priv fn byte(x: f32) -> u8 { (unit(x / 255.0) * 255.0 + 0.5).to_u8() }
+
+/// The page itself: a seamless RGBA tile lit from the top left.
+pub fn Grain.paper(g: Grain, stock: Stock) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(TILE * TILE * 4)
+    for y in 0..TILE {
+        for x in 0..TILE {
+            let here = g.relief[y * TILE + x]
+            let left = g.relief[y * TILE + ((x + TILE - 1) & MASK)]
+            let above = g.relief[((y + TILE - 1) & MASK) * TILE + x]
+            let slope = (here - left) + (here - above)
+            let light = 1.0 + stock.tooth * (slope * 0.15 + g.mottle[y * TILE + x] * 0.020)
+            // Near black, a share of nothing is nothing, so the texture is also added on top.
+            let lift = stock.tooth * slope * 2.2
+            out.push(byte(stock.base.r.to_f32() * light + lift))
+            out.push(byte(stock.base.g.to_f32() * light + lift))
+            out.push(byte(stock.base.b.to_f32() * light + lift))
+            out.push(255)
+        }
+    }
+    out
+}
+
+/// A strip of page about to be inked. `cover` is how much ink was laid down per pixel, and
+/// `spread` is how far each column has run so far, in pixels.
+pub struct Sheet {
+    w: u64
+    h: u64
+    cover: Vec<f32>
+    spread: Vec<f32>
+    /// Which ink each column uses.
+    tone: Vec<u8>
+    /// How much extra ink each column took. It seeps into the paper around the letters, in their own color.
+    seep: Vec<f32>
+    /// How much of each column still shows the fresh color, from 0 to 1.
+    damp: Vec<f32>
+    /// The columns that hold any ink, so the blank rest of the strip is never worked on.
+    priv left: u64
+    priv right: u64
+    // Working space. Only the columns near ink are filled in; the rest holds old numbers.
+    priv near: Vec<f32>
+    priv far: Vec<f32>
+    priv swap: Vec<f32>
+}
+
+pub fn Sheet.new() -> Sheet { Sheet { w: 0, h: 0, cover: [], spread: [], tone: [], seep: [], damp: [], left: 0, right: 0, near: [], far: [], swap: [] } }
+
+priv fn zeroed(mut v: Vec<f32>, n: u64) {
+    v.clear()
+    v.reserve(n)
+    for _ in 0..n { v.push(0.0) }
+}
+
+/// Room for `n` numbers. What they hold does not matter.
+priv fn roomy(mut v: Vec<f32>, n: u64) { while v.len() < n { v.push(0.0) } }
+
+/// Clears the sheet and gives it a new size. The buffers are kept for the next strip.
+pub fn Sheet.reset(mut s: Sheet, w: u64, h: u64) {
+    s.w = w
+    s.h = h
+    zeroed(mut s.cover, w * h)
+    roomy(mut s.near, w * h)
+    roomy(mut s.far, w * h)
+    roomy(mut s.swap, w * h)
+    s.left = w
+    s.right = 0
+    zeroed(mut s.spread, w)
+    zeroed(mut s.damp, w)
+    zeroed(mut s.seep, w)
+    s.tone.clear()
+    for _ in 0..w { s.tone.push(0) }
+}
+
+/// Presses a glyph onto the sheet with its corner at `x`, `y`. `load` is how wet the nib was.
+pub fn Sheet.stamp(mut s: Sheet, b: typeo.font.Bitmap, x: i64, y: i64, load: f32) {
+    // The part of the glyph that lies on the sheet.
+    let c0: u64 = if x < 0 { (0 - x).to_u64() } else { 0 }
+    let room = s.w.to_i64() - x
+    let c1: u64 = if room <= 0 { 0 } else if room < b.w.to_i64() { room.to_u64() } else { b.w }
+    if c0 >= c1 { return }
+    s.inked((x + c0.to_i64()).to_u64(), (x + c1.to_i64()).to_u64())
+    let n = c1 - c0
+    for row in 0..b.h {
+        let ty = y + row.to_i64()
+        if ty < 0 || ty >= s.h.to_i64() { continue }
+        let to = ty.to_u64() * s.w + (x + c0.to_i64()).to_u64()
+        let from = row * b.w + c0
+        for i in 0..n {
+            let c = b.cover[from + i]
+            if c != 0 {
+                let v = c.to_f32() / 255.0 * load
+                if v > s.cover[to + i] { s.cover[to + i] = v }
+            }
+        }
+    }
+}
+
+priv fn Sheet.inked(mut s: Sheet, from: u64, until: u64) {
+    if from < s.left { s.left = from }
+    if until > s.right { s.right = until }
+}
+
+/// Lays a ruled bar, for strike-through, underlines and rules.
+pub fn Sheet.bar(mut s: Sheet, x0: i64, x1: i64, y0: i64, y1: i64, load: f32) {
+    let from: u64 = if x0 < 0 { 0 } else { x0.to_u64() }
+    let until: u64 = if x1 < 0 { 0 } else if x1.to_u64() > s.w { s.w } else { x1.to_u64() }
+    if from >= until { return }
+    s.inked(from, until)
+    for y in y0..y1 {
+        if y < 0 || y >= s.h.to_i64() { continue }
+        let line = y.to_u64() * s.w
+        for x in from..until { if load > s.cover[line + x] { s.cover[line + x] = load } }
+    }
+}
+
+/// Says that columns `x0..x1` have run by `px` pixels.
+pub fn Sheet.wet(mut s: Sheet, x0: i64, x1: i64, px: f32) {
+    let from: i64 = if x0 < 0 { 0 } else { x0 }
+    let until = if x1 > s.w.to_i64() { s.w.to_i64() } else { x1 }
+    for x in from..until {
+        let at = x.to_u64()
+        if px > s.spread[at] { s.spread[at] = px }
+    }
+}
+
+/// Says that columns `x0..x1` still show `share` of the fresh color.
+pub fn Sheet.dampen(mut s: Sheet, x0: i64, x1: i64, share: f32) {
+    let from: i64 = if x0 < 0 { 0 } else { x0 }
+    let until = if x1 > s.w.to_i64() { s.w.to_i64() } else { x1 }
+    for x in from..until { s.damp[x.to_u64()] = share }
+}
+
+/// Says that columns `x0..x1` took `load` extra ink, from 0 to 1.
+pub fn Sheet.flood(mut s: Sheet, x0: i64, x1: i64, load: f32) {
+    let from: i64 = if x0 < 0 { 0 } else { x0 }
+    let until = if x1 > s.w.to_i64() { s.w.to_i64() } else { x1 }
+    for x in from..until { if load > s.seep[x.to_u64()] { s.seep[x.to_u64()] = load } }
+}
+
+/// Gives columns `x0..x1` another ink.
+pub fn Sheet.shade(mut s: Sheet, x0: i64, x1: i64, tone: u8) {
+    let from: i64 = if x0 < 0 { 0 } else { x0 }
+    let until = if x1 > s.w.to_i64() { s.w.to_i64() } else { x1 }
+    for x in from..until { s.tone[x.to_u64()] = tone }
+}
+
+/// One horizontal and one vertical running average of radius `r`, over columns `from..until` only.
+/// Everything outside those columns counts as blank.
+priv fn soften(src: [f32], mut swap: [f32], mut out: [f32], w: u64, h: u64, r: u64, from: u64, until: u64) {
+    let scale = 1.0 / (2 * r + 1).to_f32()
+    let n = until - from
+    // Each sum waits for the one before it, so four lines go side by side to fill the wait.
+    let by4 = h - h % 4
+    let top: u64 = 0
+    while top < by4 {
+        let l0 = top * w + from
+        let l1 = l0 + w
+        let l2 = l1 + w
+        let l3 = l2 + w
+        let a = src[l0..(l0 + n)]
+        let b = src[l1..(l1 + n)]
+        let c = src[l2..(l2 + n)]
+        let d = src[l3..(l3 + n)]
+        let sum = std.simd.f32x4.splat(0.0)
+        for x in 0..(if r < n { r } else { n }) { sum = sum + std.simd.f32x4.from_array([a[x], b[x], c[x], d[x]]) }
+        for x in 0..n {
+            if x + r < n { let i = x + r; sum = sum + std.simd.f32x4.from_array([a[i], b[i], c[i], d[i]]) }
+            if x > r { let i = x - r - 1; sum = sum - std.simd.f32x4.from_array([a[i], b[i], c[i], d[i]]) }
+            let v = std.simd.f32x4.to_array(sum * std.simd.f32x4.splat(scale))
+            swap[l0 + x] = v[0]
+            swap[l1 + x] = v[1]
+            swap[l2 + x] = v[2]
+            swap[l3 + x] = v[3]
+        }
+        top += 4
+    }
+    for y in by4..h {
+        let line = y * w + from
+        let here = src[line..(line + n)]
+        let sum: f32 = 0.0
+        for x in 0..(if r < n { r } else { n }) { sum += here[x] }
+        for x in 0..n {
+            if x + r < n { sum += here[x + r] }
+            if x > r { sum -= here[x - r - 1] }
+            swap[line + x] = sum * scale
+        }
+    }
+    // Each column's running sum, four columns at a time.
+    let sums: Vec<f32> = Vec.with_capacity(n)
+    for x in 0..n { sums.push(0.0) }
+    for y in 0..(if r < h { r } else { h }) {
+        let line = y * w + from
+        for x in 0..n { sums[x] = sums[x] + swap[line + x] }
+    }
+    let four = n - n % 4
+    let by = std.simd.f32x4.splat(scale)
+    for y in 0..h {
+        let line = y * w + from
+        let adds = y + r < h
+        let drops = y > r
+        let add = if adds { (y + r) * w + from } else { 0 }
+        let drop = if drops { (y - r - 1) * w + from } else { 0 }
+        let x: u64 = 0
+        while x < four {
+            let sum = std.simd.f32x4.load_slice(sums.view_of(), x)
+            if adds { sum = std.simd.f32x4.add(sum, std.simd.f32x4.load_slice(swap, add + x)) }
+            if drops { sum = std.simd.f32x4.sub(sum, std.simd.f32x4.load_slice(swap, drop + x)) }
+            std.simd.f32x4.store_slice(sum, mut sums, x)
+            std.simd.f32x4.store_slice(std.simd.f32x4.mul(sum, by), mut out, line + x)
+            x += 4
+        }
+        while x < n {
+            let sum = sums[x]
+            if adds { sum += swap[add + x] }
+            if drops { sum -= swap[drop + x] }
+            sums[x] = sum
+            out[line + x] = sum * scale
+            x += 1
+        }
+    }
+}
+
+/// Four pixels worked on together.
+priv fn all4(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+
+@inline(always)
+priv fn unit4(x: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.min(std.simd.f32x4.max(x, all4(0.0)), all4(1.0)) }
+
+/// `smooth` for four numbers.
+@inline(always)
+priv fn smooth4(lo: simd<f32, 4>, hi: simd<f32, 4>, x: simd<f32, 4>) -> simd<f32, 4> {
+    let t = unit4((x - lo) / (hi - lo))
+    t * t * (all4(3.0) - all4(2.0) * t)
+}
+
+@inline(always)
+priv fn byte4(x: simd<f32, 4>) -> simd<u32, 4> { std.simd.f32x4.to_u32(unit4(x / all4(255.0)) * all4(255.0) + all4(0.5)) }
+
+/// Four neighbors from one row of a noise tile, which starts again at its right edge.
+@inline(always)
+priv fn tile4(tile: [f32], row: u64, x: u64) -> simd<f32, 4> {
+    let at = x & MASK
+    if at + 4 <= TILE { return std.simd.f32x4.load_slice(tile, row + at) }
+    std.simd.f32x4.from_array([tile[row + at], tile[row + ((x + 1) & MASK)], tile[row + ((x + 2) & MASK)], tile[row + ((x + 3) & MASK)]])
+}
+
+/// The halo `sag` columns to the right, or straight above where the strip ends before that.
+@inline(always)
+priv fn hang4(far: [f32], above: u64, x: u64, sag: u64, until: u64) -> simd<f32, 4> {
+    if x + sag + 4 <= until { return std.simd.f32x4.load_slice(far, above + x + sag) }
+    let four: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4u64 { four[i] = far[above + x + i + (if x + i + sag < until { sag } else { 0 })] }
+    std.simd.f32x4.from_array(four)
+}
+
+/// What each column of the strip has in common from top to bottom, worked out once.
+struct Columns { k: Vec<f32>, seep: Vec<f32>, lo: Vec<f32>, hi: Vec<f32>, r: Vec<f32>, g: Vec<f32>, b: Vec<f32>, weight: Vec<f32> }
+
+/// Lets the ink run, then writes straight-alpha RGBA. `ox`, `oy` place the strip on the page, so
+/// the same fibers always pull the same way.
+pub fn Sheet.soak(mut s: Sheet, g: Grain, flow: Flow, ox: u64, oy: u64, mut out: Vec<u8>) {
+    let w = s.w
+    out.clear()
+    std.Vec.resize_u8(mut out, w * s.h * 4, 0)
+    let most: f32 = 0.0
+    for v in s.spread { if v > most { most = v } }
+    let near_r: u64 = if most < 1.2 { 1 } else { (most * 0.72 + 0.5).to_u64() }
+    let far_r = (most * 1.5 + 2.0).to_u64()
+    let sag = (most * 0.8).to_u64()
+    // Ink cannot get further than this from where it was laid.
+    let reach = near_r + far_r + sag + 4
+    let from: u64 = if s.left > reach { s.left - reach } else { 0 }
+    let until: u64 = if s.right + reach < w { s.right + reach } else { w }
+    // No strip is narrower than one letter, so there are always four columns to take together.
+    if from + 4 > until { return }
+    soften(s.cover.view_of(), mut s.swap, mut s.near, w, s.h, near_r, from, until)
+    soften(s.near.view_of(), mut s.swap, mut s.far, w, s.h, far_r, from, until)
+
+    let n = until - from
+    let c = Columns { k: Vec.with_capacity(n), seep: Vec.with_capacity(n), lo: Vec.with_capacity(n), hi: Vec.with_capacity(n), r: Vec.with_capacity(n), g: Vec.with_capacity(n), b: Vec.with_capacity(n), weight: Vec.with_capacity(n) }
+    for x in from..until {
+        // 0 while dry, toward 1 as the ink runs. Small text must keep its counters open.
+        let k = unit(s.spread[x] / (near_r.to_f32() * 1.6))
+        // Swell: a lower threshold lets the edge move outwards. Feather: fibers shift it.
+        let mid = 0.5 - 0.25 * k * flow.thirst
+        let soft = 0.42 - 0.22 * k
+        let tone = s.tone[x].to_u64()
+        let ink = flow.inks[tone]
+        let d = s.damp[x]
+        c.k.push(k)
+        // Extra ink runs ahead of the letter more strongly.
+        c.seep.push(1.0 + 4.5 * s.seep[x])
+        c.lo.push(mid - soft)
+        c.hi.push(mid + soft)
+        c.r.push(ink.r.to_f32() + (flow.fresh.r.to_f32() - ink.r.to_f32()) * d)
+        c.g.push(ink.g.to_f32() + (flow.fresh.g.to_f32() - ink.g.to_f32()) * d)
+        c.b.push(ink.b.to_f32() + (flow.fresh.b.to_f32() - ink.b.to_f32()) * d)
+        c.weight.push(flow.weights[tone])
+    }
+    let one = all4(1.0)
+    let zero = all4(0.0)
+    let least = all4(0.004)
+    let thirst = all4(flow.thirst)
+    for y in 0..s.h {
+        let line = y * w
+        let ty = ((y + oy) & MASK) * TILE
+        let above = if y > sag { (y - sag) * w } else { line }
+        let i: u64 = 0
+        loop {
+            let x = from + i
+            let sharp = std.simd.f32x4.load_slice(s.cover.view_of(), line + x)
+            let far = std.simd.f32x4.load_slice(s.far.view_of(), line + x)
+            let shows = (sharp > zero) | (far >= least)
+            if y > sag { shows = shows | (std.simd.f32x4.load_slice(s.far.view_of(), above + x) >= least) }
+            if std.simd.boolx4.any(shows) {
+                let k = std.simd.f32x4.load_slice(c.k.view_of(), i)
+                let fiber = tile4(g.fiber.view_of(), ty, x + ox)
+                let mottle = tile4(g.mottle.view_of(), ty, x + ox)
+                let near = std.simd.f32x4.load_slice(s.near.view_of(), line + x)
+                let field = sharp + (near - sharp) * k
+                let edge = field + (fiber * all4(0.26) + mottle * all4(0.10)) * k * thirst
+                let body = smooth4(std.simd.f32x4.load_slice(c.lo.view_of(), i), std.simd.f32x4.load_slice(c.hi.view_of(), i), edge)
+                // Do not let a stray fiber paint where no ink was near.
+                body = std.simd.f32x4.select(near < all4(0.02), body * near * all4(50.0), body)
+                // Wet ink also sags, so the halo hangs below the stroke and to its left.
+                let haze = far
+                if y > sag { haze = std.simd.f32x4.max(hang4(s.far.view_of(), above, x, sag, until), far) }
+                let halo = haze * haze * (all4(1.25) + all4(0.50) * fiber + all4(0.7) * mottle) * k * all4(flow.bleed) * std.simd.f32x4.load_slice(c.seep.view_of(), i)
+                // Pigment pools at the rim and thins in the middle of a stroke.
+                let core = smooth4(all4(0.72), one, near)
+                let pool = all4(0.93) - all4(0.10) * core * k + mottle * all4(0.34) * (all4(0.35) + all4(0.65) * k)
+                let a = unit4(body * unit4(pool) + unit4(halo) * (one - body))
+                let deep = one - all4(0.20) * unit4(mottle * all4(1.6) + all4(0.2)) * k
+                let red = byte4(std.simd.f32x4.load_slice(c.r.view_of(), i) * deep)
+                let green = byte4(std.simd.f32x4.load_slice(c.g.view_of(), i) * deep)
+                let blue = byte4(std.simd.f32x4.load_slice(c.b.view_of(), i) * deep)
+                let alpha = std.simd.f32x4.to_u32(a * std.simd.f32x4.load_slice(c.weight.view_of(), i) * all4(255.0) + all4(0.5))
+                let px = red | green * std.simd.u32x4.splat(256) | blue * std.simd.u32x4.splat(65536) | alpha * std.simd.u32x4.splat(16777216)
+                std.simd.u32x4.store(std.simd.u32x4.select(shows, px, std.simd.u32x4.splat(0)), mut out, (line + x) * 4)
+            }
+            if i + 4 >= n { break }
+            // The last four may overlap the ones before. Each pixel comes out the same either way.
+            i = if i + 8 > n { n - 4 } else { i + 4 }
+        }
+    }
+}
+
+/// Lays a torn strip of color under whatever is already on `rgba`. Its edges are ragged like
+/// a label ripped by hand. `ragged` is how far the edges wander, in pixels.
+pub fn tear(mut rgba: Vec<u8>, w: u64, h: u64, g: Grain, pen: Rgb, x0: f32, x1: f32, y0: f32, y1: f32, ragged: f32, ox: u64, oy: u64) {
+    let pad = ragged * 2.0 + 2.0
+    let left: u64 = if x0 < pad { 0 } else { (x0 - pad).to_u64() }
+    let right = (x1 + pad + 1.0).to_u64()
+    let top: u64 = if y0 < pad { 0 } else { (y0 - pad).to_u64() }
+    let bottom = (y1 + pad + 1.0).to_u64()
+    let lane = ((ox * 7 + oy * 3 + 29) & MASK) * TILE
+    let under = ((ox * 5 + oy * 11 + 173) & MASK) * TILE
+    for y in top..(if bottom < h { bottom } else { h }) {
+        let ty = ((y + oy) & MASK) * TILE
+        // Each row's ends stop somewhere slightly different, in steps, like torn fibers.
+        let step = ((y / 3) * 3 + oy) & MASK
+        let end0 = (g.mottle[step * TILE + (ox & MASK)] * 1.5 + g.fiber[ty + ((ox + 31) & MASK)] * 0.7) * ragged
+        let end1 = (g.mottle[step * TILE + ((ox + 211) & MASK)] * 1.5 + g.fiber[ty + ((ox + 97) & MASK)] * 0.7) * ragged
+        for x in left..(if right < w { right } else { w }) {
+            let slow = (x / 4 + ox) & MASK
+            let chunk = ((x / 5) * 5 + ox) & MASK
+            let up = (g.mottle[lane + slow] * 1.1 + g.fiber[lane + chunk] * 0.8) * ragged
+            let down = (g.mottle[under + slow] * 1.1 + g.fiber[under + chunk] * 0.8) * ragged
+            let fx = x.to_f32() + 0.5
+            let fy = y.to_f32() + 0.5
+            let m = unit(fx - x0 - end0 + 0.5) * unit(x1 + end1 - fx + 0.5) * unit(fy - y0 - up + 0.5) * unit(y1 + down - fy + 0.5)
+            if m > 0.003 {
+                let at = (y * w + x) * 4
+                let a = rgba[at + 3].to_f32() / 255.0
+                let all = a + m * (1.0 - a)
+                let mix = if all > 0.0 { a / all } else { 0.0 }
+                // A little unevenness, as if printed.
+                let press = 0.965 + 0.07 * g.mottle[ty + ((x + ox) & MASK)]
+                rgba[at] = byte(rgba[at].to_f32() * mix + pen.r.to_f32() * press * (1.0 - mix))
+                rgba[at + 1] = byte(rgba[at + 1].to_f32() * mix + pen.g.to_f32() * press * (1.0 - mix))
+                rgba[at + 2] = byte(rgba[at + 2].to_f32() * mix + pen.b.to_f32() * press * (1.0 - mix))
+                rgba[at + 3] = (all * 255.0 + 0.5).to_u8()
+            }
+        }
+    }
+}

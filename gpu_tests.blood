@@ -1,0 +1,31 @@
+namespace typeo.gpu
+
+const HEAD: str = "struct Params { kind: u32, dark: u32, age: f32, life: f32, at: vec2f, size: vec2f, power: f32, seed: f32 }\n"
+
+test "a shader becomes Metal source with the right binding numbers" {
+    let (text, bytes) = translate("${HEAD}fn shade(uv: vec2f, px: vec2f) -> vec4f { return vec4f(1.0, 0.0, 0.0, 0.5); }")?
+    // 40 bytes of numbers, filled up to 48. `draw` takes either.
+    assert bytes == 48
+    assert text.contains("shader_vs") && text.contains("shader_fs")
+}
+
+test "a broken shader is refused, not run" {
+    let refused = try { let _ = translate("${HEAD}fn shade(uv: vec2f, px: vec2f) -> vec4f { return nonsense; }")?; false } catch { shader.Error { .. } => true }
+    assert refused
+}
+
+const BODY: str = "fn sub(p: vec2f) -> f32 { return paper(p).x; }\nfn shade(uv: vec2f, px: vec2f) -> vec4f { return vec4f(vec3f(sub(frame.pointer + px / frame.dpr)), 1.0); }"
+
+test "a shader's paper becomes the app's paper, and its other functions stay" {
+    let own = "fn paper(p: vec2f) -> vec3f {\n  // a } that does not count\n  if (p.x > 1234.5) { return vec3f(0.25); }\n  return vec3f(0.5);\n}\n"
+    let (text, _) = translate("$HEAD$own$BODY")?
+    assert wants_paper(text)
+    assert text.contains("_f.paper.sample") && !text.contains("1234.5") && !text.contains("70707")
+    // Every function takes the frame that holds the paper, and none is left with the old one.
+    assert !text.contains("constant Frame &_f") && text.contains("thread const Held &_f")
+}
+
+test "a shader with no paper, or one it never reads, is left alone" {
+    let (text, _) = translate("${HEAD}fn paper(p: vec2f) -> vec3f { return vec3f(0.5); }\nfn shade(uv: vec2f, px: vec2f) -> vec4f { return vec4f(1.0); }")?
+    assert !wants_paper(text) && text.contains("constant Frame &_f [[buffer(0)]]")
+}

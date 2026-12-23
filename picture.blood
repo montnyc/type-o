@@ -1,0 +1,323 @@
+/// Pictures in notes: finds the file a note names, reads its size, and prints it on the page's paper
+/// with a torn edge. Only files on this Mac are read. A picture on the web stays a link.
+namespace typeo.picture
+
+/// Where pictures added to a note are kept, inside the notes folder.
+pub const FOLDER: str = "pictures"
+pub const KINDS: [str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"]
+/// Larger files are left alone, so that one of them cannot stop the app for seconds.
+priv const MOST_BYTES: u64 = 67_108_864
+/// Prints to keep. The window has room for 256 images, and the page's rows take most of them.
+priv const MOST_PRINTS: u64 = 12
+
+/// A picture some note names, and the file it stands for. `modified_ns` is 0 while there is none.
+struct File { url: str, modified_ns: i64 }
+
+/// A picture made ready for the window, `w` by `h` pixels.
+struct Print { url: str, w: u64, h: u64, dark: bool, id: ui.ImageId, used: u64 }
+
+pub struct Album {
+    home: str
+    files: Vec<File> = []
+    prints: Vec<Print> = []
+}
+
+pub fn Album.new(move home: str) -> Album { Album { home: move home } }
+
+priv fn hex_value(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u64()) } else if b >= 'a' && b <= 'f' { .Some((b - 'a').to_u64() + 10) } else if b >= 'A' && b <= 'F' { .Some((b - 'A').to_u64() + 10) } else { .None }
+}
+
+/// Takes `%20` and the like out of an address.
+priv fn plain(url: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < url.len() {
+        if url.byte(i) == '%' && i + 2 < url.len() {
+            if hex_value(url.byte(i + 1)) is .Some(a) { if hex_value(url.byte(i + 2)) is .Some(b) { out.push((a * 16 + b).to_u8()); i += 3; continue } }
+        }
+        out.push(url.byte(i))
+        i += 1
+    }
+    std.text.from_utf8(out) ?? url.clone()
+}
+
+/// The path of the file `url` names from a note in `dir`, or none if it is somewhere else, such as the web.
+pub fn path_of(dir: str, home: str, url: str) -> Option<str> {
+    if url.is_empty() || url.starts_with("//") { return .None }
+    if url.starts_with("file://") { let p = plain(url[7..url.len()].clone()); return if p.starts_with("/") { .Some(move p) } else { .None } }
+    // Any other `word:` at the start is a kind of address and not a file.
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b == ':' { return .None }
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.') { break }
+    }
+    let p = plain(url).clone()
+    if p.starts_with("/") { return .Some(move p) }
+    if p.starts_with("~/") { return .Some("$home/${p[2..p.len()]}") }
+    .Some("$dir/$p")
+}
+
+/// An address for a file name, safe between the round brackets of a link.
+pub fn address(name: str) -> str { name.replace("%", "%25").replace(" ", "%20").replace("(", "%28").replace(")", "%29").replace("<", "%3C").replace(">", "%3E") }
+
+/// Whether the file at `path` looks like a picture, by its name.
+pub fn is_picture(path: str) -> bool {
+    let low = std.text.lower(path)
+    for k in KINDS { if low.ends_with(".$k") { return true } }
+    false
+}
+
+priv fn bytes_at(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    (try { if std.sys.Fs.stat(path)?.len > MOST_BYTES { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }; std.sys.Fs.read(path)? }).ok()
+}
+
+/// How a camera was held, from 1 to 8, as a JPEG file says it. 1 is upright.
+priv fn held(b: [u8]) -> u64 {
+    if b.len() < 4 || b[0] != 0xFF || b[1] != 0xD8 { return 1 }
+    let at: u64 = 2
+    while at + 4 <= b.len() && b[at] == 0xFF && b[at + 1] != 0xDA {
+        let size = b[at + 2].to_u64() * 256 + b[at + 3].to_u64()
+        let t = at + 10
+        if b[at + 1] == 0xE1 && size >= 22 && t + 14 <= b.len() && b[at + 4] == 'E' && b[at + 5] == 'x' && b[at + 6] == 'i' && b[at + 7] == 'f' {
+            let little = b[t] == 'I'
+            let list = t + number(b, t + 4, 4, little)
+            if list + 2 > b.len() { return 1 }
+            for i in 0..number(b, list, 2, little) {
+                let e = list + 2 + i * 12
+                if e + 12 > b.len() { return 1 }
+                if number(b, e, 2, little) == 0x0112 { let way = number(b, e + 8, 2, little); return if way >= 1 && way <= 8 { way } else { 1 } }
+            }
+            return 1
+        }
+        at += 2 + size
+    }
+    1
+}
+
+priv fn number(b: [u8], at: u64, n: u64, little: bool) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = v * 256 + b[if little { at + n - 1 - i } else { at + i }].to_u64() }
+    v
+}
+
+/// The size of a picture in pixels, the right way up.
+pub fn size_of(b: [u8]) -> Option<(u64, u64)> {
+    let .Some(h) = image.probe(b, image.Caps { max_pixels: image.MAX_RASTER_PIXELS }) else { return .None }
+    if h.w == 0 || h.h == 0 { return .None }
+    if held(b) >= 5 { .Some((h.h.to_u64(), h.w.to_u64())) } else { .Some((h.w.to_u64(), h.h.to_u64())) }
+}
+
+/// Turns a picture the right way up.
+priv fn upright(p: image.Image, way: u64) -> image.Image {
+    let w = p.w.to_u64()
+    let h = p.h.to_u64()
+    let (ow, oh) = if way >= 5 { (h, w) } else { (w, h) }
+    let out: Vec<u8> = Vec.with_capacity(ow * oh * 4)
+    for y in 0..oh {
+        for x in 0..ow {
+            let (sx, sy) = match way { 2 => (w - 1 - x, y), 3 => (w - 1 - x, h - 1 - y), 4 => (x, h - 1 - y), 5 => (y, x), 6 => (y, h - 1 - x), 7 => (w - 1 - y, h - 1 - x), 8 => (w - 1 - y, x), _ => (x, y) }
+            let at = (sy * w + sx) * 4
+            for c in 0..4u64 { out.push(p.pixels[at + c]) }
+        }
+    }
+    image.Image { w: ow.to_u32(), h: oh.to_u32(), pixels: move out }
+}
+
+/// Reads a picture and makes it `w` by `h` pixels.
+priv fn decode(b: [u8], w: u64, h: u64) -> Option<image.Image> {
+    let caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS }
+    let way = held(b)
+    let (rw, rh) = if way >= 5 { (h, w) } else { (w, h) }
+    let jpeg = b.len() > 2 && b[0] == 0xFF && b[1] == 0xD8
+    // A photo far larger than its place on the page is read at half or a quarter of its size.
+    let scale: u32 = 8
+    if jpeg { if image.probe(b, caps) is .Some(head) { if head.w.to_u64() / 4 >= rw && head.h.to_u64() / 4 >= rh { scale = 2 } else if head.w.to_u64() / 2 >= rw && head.h.to_u64() / 2 >= rh { scale = 4 } } }
+    let got = if jpeg { (try image.jpeg_decode(b, caps, scale)).ok() } else { (try image.decode(b, caps)).ok() }
+    let .Some(full) = move got else { return .None }
+    let .Some(fit) = (try image.resize_with_cap(full, rw.to_u32(), rh.to_u32(), image.MAX_RASTER_PIXELS)).ok() else { return .None }
+    .Some(if way > 1 { upright(fit, way) } else { move fit })
+}
+
+/// Lays a see-through picture on a light or dark ground if it could not be read on this page.
+priv fn back(mut p: image.Image, skin: typeo.skin.Skin) {
+    let light: u64 = 0
+    let solid: u64 = 0
+    let clear: u64 = 0
+    for i in 0..(p.pixels.len() / 4) {
+        let a = p.pixels[i * 4 + 3].to_u64()
+        if a < 128 { clear += 1 } else { solid += 1; light += p.pixels[i * 4 + 1].to_u64() }
+    }
+    if solid == 0 || clear * 50 < solid { return }
+    let mean = light / solid
+    let page = skin.page.g.to_u64()
+    if (if mean > page { mean - page } else { page - mean }) > 90 { return }
+    let other = typeo.skin.of(page > 128).page
+    let under: [u8; 3] = [other.r, other.g, other.b]
+    for i in 0..(p.pixels.len() / 4) {
+        let a = p.pixels[i * 4 + 3].to_u64()
+        for c in 0..3u64 { p.pixels[i * 4 + c] = ((p.pixels[i * 4 + c].to_u64() * a + under[c].to_u64() * (255 - a) + 127) / 255).to_u8() }
+        p.pixels[i * 4 + 3] = 255
+    }
+}
+
+/// Prints a picture on the paper: the edge is torn, and the grain of the page shows through a little.
+pub fn print(mut press: typeo.page.Press, b: [u8], w: u64, h: u64, look: typeo.page.Look) -> Option<Vec<u8>> {
+    let .Some(p) = decode(b, w, h) else { return .None }
+    back(mut p, typeo.skin.of(look.dark))
+    let mask: Vec<u8> = []
+    press.label(w, h, typeo.ink.Rgb { r: 246, g: 246, b: 246 }, 1.1 * look.scale, w + h * 3, mut mask)
+    for i in 0..(w * h) {
+        let m = mask[i * 4 + 3].to_u32()
+        // The mask is a sheet of plain ink, so its tone is the paper's own unevenness.
+        let tone = mask[i * 4].to_u32()
+        for c in 0..3u64 { let v = p.pixels[i * 4 + c].to_u32() * tone / 246; p.pixels[i * 4 + c] = (if v > 255 { 255 } else { v }).to_u8() }
+        p.pixels[i * 4 + 3] = (p.pixels[i * 4 + 3].to_u32() * m / 255).to_u8()
+    }
+    .Some(std.mem.take(mut p.pixels))
+}
+
+/// Reads the sizes of pictures the page has asked for. Says whether there were any.
+pub fn Album.measure(mut al: Album, dir: str, mut page: typeo.lay.Page) -> bool needs { std.sys.Fs } {
+    if page.missing.is_empty() { return false }
+    let asked = std.mem.take(mut page.missing)
+    for url in asked { al.learn(dir, url, mut page) }
+    true
+}
+
+priv fn Album.learn(mut al: Album, dir: str, url: str, mut page: typeo.lay.Page) needs { std.sys.Fs } {
+    let modified: i64 = 0
+    let size = (0u64, 0u64)
+    if path_of(dir, al.home, url) is .Some(path) {
+        modified = when(path)
+        if modified != 0 { if bytes_at(path) is .Some(b) { size = size_of(b) ?? (0, 0) } }
+    }
+    let (w, h) = size
+    page.learn(url, w.to_f32(), h.to_f32())
+    for i in 0..al.files.len() { if al.files[i].url == url { al.files[i].modified_ns = modified; return } }
+    al.files.push(File { url: url.clone(), modified_ns: modified })
+}
+
+priv fn when(path: str) -> i64 needs { std.sys.Fs } {
+    (try { if std.sys.Fs.exists(path)? { std.sys.Fs.stat(path)?.modified.ns } else { 0 } }).ok() ?? 0
+}
+
+/// Looks again at the files of the pictures on this page. Says whether any has come, gone or changed.
+pub fn Album.recheck(mut al: Album, dir: str, mut page: typeo.lay.Page) -> bool needs { std.sys.Fs } {
+    let changed: Vec<str> = []
+    for q in page.paras {
+        for url in q.urls {
+            let .Some(path) = path_of(dir, al.home, url) else { continue }
+            for f in al.files { if f.url == url && f.modified_ns != when(path) && !changed.contains(url) { changed.push(url.clone()) } }
+        }
+    }
+    for url in changed {
+        al.learn(dir, url, mut page)
+        // Prints of the old file are made again.
+        for i in 0..al.prints.len() { if al.prints[i].url == url { al.prints[i].url = "" } }
+    }
+    !changed.is_empty()
+}
+
+/// The notes folder has changed, so the same address may now be another file.
+pub fn Album.forget(mut al: Album, mut page: typeo.lay.Page) {
+    al.files.clear()
+    page.known.clear()
+    page.known_rev += 1
+    for i in 0..al.prints.len() { al.prints[i].url = "" }
+}
+
+/// The print of `url` at this size, if it has been made.
+pub fn Album.find(mut al: Album, url: str, w: u64, h: u64, dark: bool, turn: u64) -> Option<ui.ImageId> {
+    for i in 0..al.prints.len() {
+        if al.prints[i].w == w && al.prints[i].h == h && al.prints[i].dark == dark && al.prints[i].url == url { al.prints[i].used = turn; return .Some(al.prints[i].id) }
+    }
+    .None
+}
+
+/// Makes a print and gives it to the window. One that could not be made is remembered, with no image.
+pub fn Album.make(mut al: Album, mut press: typeo.page.Press, dir: str, url: str, w: u64, h: u64, look: typeo.page.Look, turn: u64, mut win: ui.Window) -> ui.ImageId needs { std.sys.Fs, ui.WindowHost } {
+    let id = ui.ImageId.none()
+    if al.prints.len() >= MOST_PRINTS {
+        let old: u64 = 0
+        for i in 0..al.prints.len() { if al.prints[i].used < al.prints[old].used { old = i } }
+        if al.prints[old].used < turn { id = al.prints[old].id; let _ = (try al.prints.remove(old)).ok() }
+    }
+    let made: Option<Vec<u8>> = .None
+    if path_of(dir, al.home, url) is .Some(path) { if bytes_at(path) is .Some(b) { made = print(mut press, b, w, h, look) } }
+    if made is .Some(px) { id = win.replace_image(id, px, w, h) } else if !id.is_none() { win.release_image(id); id = ui.ImageId.none() }
+    al.prints.push(Print { url: url.clone(), w, h, dark: look.dark, id, used: turn })
+    id
+}
+
+/// Lays the pictures of a note on a drawing of the whole of it.
+pub fn lay(mut pic: image.Image, mut press: typeo.page.Press, page: typeo.lay.Page, dir: str, home: str, look: typeo.page.Look, margin: f32) needs { std.sys.Fs } {
+    let k = look.scale
+    for q in page.paras {
+        for shot in q.pics {
+            let w = (shot.w * k).to_u64()
+            let h = (shot.h * k).to_u64()
+            let .Some(path) = path_of(dir, home, shot.url) else { continue }
+            let .Some(b) = bytes_at(path) else { continue }
+            let .Some(px) = print(mut press, b, w, h, look) else { continue }
+            typeo.emoji.stamp(mut pic, image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px }, ((margin + shot.x) * k).to_u64(), ((margin + q.y + shot.y) * k).to_u64())
+        }
+    }
+}
+
+/// The longest side of a picture in an exported page, in pixels.
+priv const MOST_SIDE: u64 = 2400
+
+/// A picture drawn again from its pixels alone, and its kind. A photo's file can also hold the place
+/// and time it was taken, the camera, and more pictures after the first. None of that is kept.
+pub fn bare(b: [u8]) -> Option<(str, Vec<u8>)> {
+    let .Some(head) = image.probe(b, image.Caps { max_pixels: image.MAX_RASTER_PIXELS }) else { return .None }
+    let .Some((w, h)) = size_of(b) else { return .None }
+    let side = if w > h { w } else { h }
+    let (ow, oh) = if side > MOST_SIDE { ((w * MOST_SIDE + side - 1) / side, (h * MOST_SIDE + side - 1) / side) } else { (w, h) }
+    let .Some(p) = decode(b, ow, oh) else { return .None }
+    let solid = true
+    for i in 0..(p.pixels.len() / 4) { if p.pixels[i * 4 + 3] != 255 { solid = false; break } }
+    let mime = head.format.mime()
+    if solid && (mime == "image/jpeg" || mime == "image/webp") {
+        let .Some(out) = (try image.jpeg_encode(p, 90)).ok() else { return .None }
+        return .Some(("image/jpeg", move out))
+    }
+    let .Some(out) = (try image.png_encode(p)).ok() else { return .None }
+    .Some(("image/png", move out))
+}
+
+/// An address fit to leave this Mac. One that spells out folders keeps only the name of the file.
+priv fn shared(dir: str, home: str, url: str) -> str {
+    let tells = url.starts_with("/") || url.starts_with("~") || url.starts_with("file:") || url.contains("..")
+    if !tells || path_of(dir, home, url) is .None { return url.clone() }
+    let at = url.len()
+    while at > 0 && url.byte(at - 1) != '/' { at -= 1 }
+    url[at..url.len()].clone()
+}
+
+/// Puts the pictures of a web page into the page itself, so that it can be sent as one file. Nothing
+/// in it says where files are kept on this Mac.
+pub fn embed(html: str, dir: str, home: str) -> str needs { std.sys.Fs } {
+    let out: str = ""
+    let rest = 0u64
+    loop {
+        let shot = (try html[rest..html.len()].find("<img src=\"")).ok()
+        let link = (try html[rest..html.len()].find("<a href=\"")).ok()
+        if shot is .None && link is .None { break }
+        let is_shot = (shot ?? html.len()) < (link ?? html.len())
+        let from = rest + if is_shot { (shot ?? 0) + 10 } else { (link ?? 0) + 9 }
+        let to = from
+        while to < html.len() && html.byte(to) != '"' { to += 1 }
+        out.push(html[rest..from])
+        let url = html[from..to].clone().replace("&amp;", "&")
+        let data: Option<str> = .None
+        if is_shot { if path_of(dir, home, url) is .Some(path) { if bytes_at(path) is .Some(b) {
+            if bare(b) is .Some((mime, px)) { data = .Some("data:$mime;base64,${std.enc.base64_str(px, .Standard)}") }
+        } } }
+        out.push(data ?? shared(dir, home, html[from..to].clone()))
+        rest = to
+    }
+    out.push(html[rest..html.len()])
+    out
+}

@@ -1,0 +1,1206 @@
+/// Draws the window: the two side columns, the toolbar, the page and the panels over it.
+namespace typeo.desk
+
+@derive(Copy, Eq)
+pub enum Art {
+    Poster
+    /// A torn label behind `chars` letters, `tall` points high.
+    Label { chars: u64, tall: u64, pen: u64 }
+    Bar
+    /// `wet` is a step of `typeo.icon.stage`, or `typeo.icon.OVER` for the one under the pointer.
+    Icon { icon: typeo.icon.Icon, hot: bool, wet: u64 }
+    /// The torn paper under a panel, a message or a question.
+    Scrap { w: u64, h: u64, red: bool }
+    /// A to-do's box, used for settings that are on or off.
+    Box { on: bool }
+    /// A slider, with the pen `at` points along it.
+    Track { at: u64, which: u64 }
+}
+
+pub const BOX_SIDE: f32 = 21.0
+pub const TRACK_W: f32 = 246.0
+
+/// How far along its line each slider stands, from 0 to 1.
+priv fn slid(a: typeo.app.App, which: typeo.app.Slide) -> f32 {
+    match which { .Bleed => a.bleed, .Size => (a.size - 12.0) / 16.0, .Width => (a.width - 460.0) / 540.0 }
+}
+
+priv fn track(a: typeo.app.App, which: typeo.app.Slide) -> Art {
+    let t = slid(a, which)
+    let t = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    .Track { at: (t * (TRACK_W - 10.0) + 0.5).to_u64(), which: match which { .Bleed => 1, .Size => 2, .Width => 3 } }
+}
+
+/// The size of the open panel. Its paper is torn to this size before the panel is drawn.
+priv fn panel_size(a: typeo.app.App) -> (f32, f32) {
+    let pad: f32 = 28.0
+    match a.panel {
+        .None => (0.0, 0.0)
+        .Places => (230.0, pad + 4.0 * 26.0 + 22.0 + 24.0 + (if a.tags.is_empty() { 22.0 } else if a.tags.len() > 9 { 234.0 } else { a.tags.len().to_f32() * 26.0 }))
+        .Heading => (240.0, pad + 5.0 * 28.0)
+        .Ink => (290.0, pad + 36.0 + 6.0 + 3.0 * 56.0 + 4.0 + 5.0 * 28.0)
+        .Word => (230.0, pad + (if a.word.guesses.is_empty() { 24.0 } else { a.word.guesses.len().to_f32() * 28.0 }) + 13.0 + 28.0)
+        .More => {
+            let rows: f32 = 2.0
+            let lines: f32 = 0.0
+            for i in 0..tools().len() { if folded(a, i) { rows += 1.0; lines = 1.0 } }
+            if a.name is .Some(_) { rows += if a.trashed { 2.0 } else { 7.0 }; lines += 1.0 }
+            (302.0, pad + rows * 28.0 + lines * 13.0)
+        }
+        .Quick => (520.0, pad + 48.0 + (if a.quick_list.is_empty() { 24.0 } else { a.quick_list.len().to_f32() * 30.0 }))
+    }
+}
+
+priv fn offer_name(a: typeo.app.App) -> str { match a.offer { .PutBack | .Untick => "Undo", .Restore => "Restore", .None => "" } }
+
+priv fn toast_w(a: typeo.app.App) -> f32 {
+    let act = offer_name(a)
+    width_of(a.toast.char_count(), UI) + 34.0 + (if act.is_empty() { 0.0 } else { width_of(act.len(), UI) + 26.0 })
+}
+
+priv fn scrap(size: (f32, f32), red: bool) -> Art { let (w, h) = size; .Scrap { w: w.to_u64(), h: h.to_u64(), red } }
+
+priv fn torn(d: Desk, mut v: ui.View<typeo.app.Msg>, art: Art) {
+    if d.piece(art) is .Some(p) { v.image("torn", ui.Size { w: p.w, h: p.h }, p.id) }
+}
+
+priv const ASK: (f32, f32) = (420.0, 140.0)
+
+@derive(Copy)
+pub struct Piece { art: Art, dark: bool, scale: f32, bleed: f32, id: ui.ImageId, w: f32, h: f32 }
+
+/// One inked row that is on screen now.
+@derive(Copy)
+pub struct Shown { id: ui.ImageId, w: f32, h: f32 }
+
+pub struct Printed { url: str, w: u64, h: u64, id: ui.ImageId }
+
+pub struct Desk {
+    app: typeo.app.App
+    pieces: Vec<Piece> = []
+    /// Rows `first..first + shown.len()` of the page order.
+    first: u64 = 0
+    shown: Vec<Shown> = []
+    paper: ui.ImageId
+    drop: ui.ImageId
+    drop_side: f32 = 0.0
+    /// The pictures on screen, by address and size in pixels. Some have no image.
+    prints: Vec<Printed> = []
+    /// Blood drawn over the window, and where it goes.
+    gore: [Option<(ui.ImageId, ui.Rect)>; 3] = [.None, .None, .None]
+    /// The size the window opens at.
+    start_w: f32 = 1240.0
+    start_h: f32 = 820.0
+}
+
+pub const TEXT: u8 = 16
+pub const STRONG: u8 = 17
+pub const SIGN: u8 = 18
+/// Menlo's letters are all this wide, as a share of the type size.
+pub const ADVANCE: f32 = 0.60205
+pub const UI: f32 = 12.5
+
+pub fn width_of(chars: u64, size: f32) -> f32 { chars.to_f32() * size * ADVANCE }
+
+/// The pieces of torn paper this window needs right now.
+pub fn wanted(a: typeo.app.App) -> Vec<Art> {
+    let out: Vec<Art> = [.Poster, .Bar, .Label { chars: pick_name(a.pick).char_count(), tall: 22, pen: 0 }]
+    for i in typeo.icon.all() {
+        let hot = hot(a, i)
+        out.push(.Icon { icon: i, hot, wet: a.icon_step(i) })
+        out.push(.Icon { icon: i, hot, wet: typeo.icon.OVER })
+    }
+    for pen in 0..typeo.mark.PENS_SHOWN { out.push(.Label { chars: 2, tall: 24, pen }) }
+    if !(a.panel is .None) { out.push(scrap(panel_size(a), false)) }
+    if a.panel is .Ink {
+        out.push(.Box { on: true })
+        out.push(.Box { on: false })
+        for which in [typeo.app.Slide.Bleed, .Size, .Width] { out.push(track(a, which)) }
+        out.push(.Label { chars: if a.dark { 4 } else { 5 }, tall: 22, pen: 0 })
+    }
+    if a.panel is .Heading { out.push(.Label { chars: level_name(level_now(a)).len(), tall: 22, pen: 0 }) }
+    if !a.toast.is_empty() { out.push(scrap((toast_w(a), 36.0), true)) }
+    if a.asking { out.push(scrap(ASK, false)) }
+    if a.asking { out.push(.Label { chars: delete_words(a).char_count(), tall: 26, pen: 0 }) }
+    out
+}
+
+/// Whether a tool is in use: its panel is open, or the caret is in text it has styled.
+pub fn hot(a: typeo.app.App, i: typeo.icon.Icon) -> bool {
+    match i {
+        .New => return true
+        .Find => return a.find_open
+        .Ink => return a.panel is .Ink
+        .More => return a.panel is .More
+        _ => {}
+    }
+    if i is .Head && a.panel is .Heading { return true }
+    let (kind, flags) = a.style_here()
+    match i {
+        .Head => kind is .Heading { .. }
+        .Bold => flags & typeo.mark.BOLD != 0
+        .Italic => flags & typeo.mark.ITALIC != 0
+        .Strike => flags & typeo.mark.STRIKE != 0
+        .Code => flags & typeo.mark.CODE != 0
+        .Link => flags & typeo.mark.LINK != 0 && flags & typeo.mark.PICTURE == 0
+        .Picture => flags & typeo.mark.PICTURE != 0
+        .Bullets => kind is .Bullet
+        .Numbers => kind is .Number
+        .Tasks => kind is .Task { .. }
+        .Quote => kind is .Quote
+        _ => false
+    }
+}
+
+pub fn label_w(chars: u64) -> f32 { width_of(chars, UI) + 14.0 }
+
+pub fn pick_name(p: typeo.shelf.Pick) -> str {
+    match p { .All => "NOTES", .Todos => "TO-DOS", .Untagged => "UNTAGGED", .Trash => "TRASH", .Tag { name } => "#$name" }
+}
+
+/// The same place, when it is not the chosen one.
+pub fn place_name(p: typeo.shelf.Pick) -> str {
+    match p { .All => "Notes", .Todos => "To-dos", .Untagged => "Untagged", .Trash => "Trash", .Tag { name } => "#$name" }
+}
+
+priv fn Desk.piece(d: Desk, art: Art) -> Option<Piece> {
+    for p in d.pieces { if p.art == art && p.dark == d.app.dark && p.scale == d.app.scale { return .Some(p) } }
+    .None
+}
+
+/// A tool's picture. Between a press and the next print, the last one made stands in.
+priv fn Desk.icon(d: Desk, icon: typeo.icon.Icon, hot: bool, over: bool) -> Option<Piece> {
+    let step = d.app.icon_step(icon)
+    let exact = d.piece(.Icon { icon, hot, wet: if over && step == 0 { typeo.icon.OVER } else { step } })
+    if exact is .Some(_) { return exact }
+    for p in d.pieces { if p.art is .Icon { icon: i, .. } { if i == icon { return .Some(p) } } }
+    .None
+}
+
+/// The delete button names what it deletes.
+priv fn delete_words(a: typeo.app.App) -> str { let n = a.shelf.count(.Trash); if n == 1 { "Delete 1 note" } else { "Delete $n notes" } }
+
+priv struct Ink { skin: typeo.skin.Skin, ink: ui.Color, soft: ui.Color, faint: ui.Color, red: ui.Color, red_text: ui.Color, line: ui.Color, page: ui.Color, surface: ui.Color, clear: ui.Color }
+
+priv fn inks(dark: bool) -> Ink {
+    let s = typeo.skin.of(dark)
+    Ink { skin: s, ink: typeo.skin.color(s.ink), soft: typeo.skin.color(s.soft), faint: typeo.skin.color(s.faint), red: typeo.skin.color(s.red), red_text: typeo.skin.color(s.red_text), line: typeo.skin.color(s.line), page: typeo.skin.color(s.page), surface: typeo.skin.color(s.surface), clear: ui.Color.clear() }
+}
+
+priv fn words(mut v: ui.View<typeo.app.Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color, w: ui.Sizing, h: f32) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+    v.text_box(key, text, w, .Fixed { pt: h }, st)
+}
+
+/// A text field. While it is empty it shows its name, in a fainter ink.
+priv fn field(c: Ink, bg: ui.Color, size: f32, empty: bool) -> ui.Style {
+    ui.Style { font: ui.Font.sized(size, TEXT), color: .Some(if empty { c.faint } else { c.ink }), caret_ink: .Some(c.red), bg: .Some(bg), border_w: 1.0, border: .Some(c.line), hover_border: .Some(c.line), pressed_border: .Some(c.soft), pad: ui.Insets.xy(size * 0.72, size * 0.32 - 1.0) }
+}
+
+/// A box that can take the keyboard. A bright outline shows when it has it.
+priv fn stop(c: Ink, bg: ui.Color, over: ui.Color) -> ui.Style {
+    ui.Style { font: ui.Font.sized(0.0, 0u8), bg: .Some(bg), hover_bg: .Some(over), pressed_bg: .Some(over), border_w: 1.5, border: .Some(c.clear), hover_border: .Some(c.clear), pressed_border: .Some(c.soft), pad: ui.Insets.zero() }
+}
+
+/// Shortcut keys, in the system's own letters. Menlo draws the signs too small to read.
+priv fn keys_text(mut v: ui.View<typeo.app.Msg>, key: str, text: str, color: ui.Color, w: f32) {
+    let st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right), color: .Some(color) })
+    v.text_box(key, text, .Fixed { pt: w }, .Fixed { pt: 18.0 }, st)
+}
+
+/// A plain text button. It brightens under the pointer.
+priv fn press(mut v: ui.View<typeo.app.Msg>, key: str, text: str, w: f32, h: f32, face: u8, size: f32, color: ui.Color, hover: ui.Color, move msg: typeo.app.Msg) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color), hover_color: .Some(hover), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), border_w: 1.5, border: .Some(ui.Color.clear()), hover_border: .Some(ui.Color.clear()), pressed_border: .Some(color), pad: ui.Insets { left: 0.0, top: (h - size * 1.7) * 0.5 - 2.0, right: 0.0, bottom: 0.0 }, text_align: .Some(.Center) })
+    v.button_box(key, text, .Fixed { pt: w }, .Fixed { pt: h }, st, move msg)
+}
+
+/// A picture button. It returns whether the pointer is on it.
+priv fn tool(d: Desk, c: Ink, mut v: ui.View<typeo.app.Msg>, key: str, name: str, icon: typeo.icon.Icon, move msg: typeo.app.Msg) -> bool {
+    let over = false
+    let hot = hot(d.app, icon)
+    let on = !(icon is .New) && hot
+    v.stack(key, ui.Box { w: .Fixed { pt: TOOL }, h: .Fixed { pt: 30.0 } }) { mut v =>
+        let st = v.style(stop(c, c.clear, c.surface))
+        v.button_box("press", name, .Fill, .Fill, st, move msg)
+        if on { v.describe(ui.SELECTED, "") }
+        let id = v.last_id()
+        over = v.is_hovered(id)
+        v.col("at", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            if d.icon(icon, hot, over) is .Some(p) { v.image("icon", ui.Size { w: p.w, h: p.h }, p.id) }
+        }
+        // A tool in use is red and underlined, so it does not depend on seeing red.
+        if on {
+            v.col("used", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                v.decorative()
+                gap_h(mut v, "above", 27.0)
+                let st = v.style(ui.Style { bg: .Some(c.red) })
+                v.rect("line", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 2.0 }, style: st })
+            }
+        }
+    }
+    over
+}
+
+/// The name of the tool under the pointer.
+priv fn hint_box(c: Ink, mut v: ui.View<typeo.app.Msg>, text: str, keys: str, mid: f32, most: f32) {
+    let end = if keys.is_empty() { 0.0f32 } else { 10.0 + keys.char_count().to_f32() * 13.0 }
+    let w = width_of(text.char_count(), 11.0) + 21.0 + end
+    let x = mid - w * 0.5
+    if x + w > most - 6.0 { x = most - 6.0 - w }
+    if x < 6.0 { x = 6.0 }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("hint", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        v.decorative()
+        gap_h(mut v, "above", typeo.app.TOOLBAR + 5.0)
+        v.row("across", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            gap_w(mut v, "before", x)
+            let st = v.style(ui.Style { bg: .Some(c.surface), border_w: 1.0, border: .Some(c.line), pad: ui.Insets.xy(10.0, 0.0) })
+            v.row("box", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 25.0 }, style: st, align: .Center }) { mut v =>
+                words(mut v, "text", text, 11.0, TEXT, c.ink, .Fill, 18.0)
+                if !keys.is_empty() { keys_text(mut v, "keys", keys, c.soft, end) }
+            }
+        }
+    }
+}
+
+/// A small button that shows a sign, such as an arrow, and says its real name to a screen reader.
+priv fn sign(c: Ink, mut v: ui.View<typeo.app.Msg>, key: str, name: str, text: str, w: f32, h: f32, move msg: typeo.app.Msg) {
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        let st = v.style(stop(c, c.clear, c.line))
+        v.button_box("press", name, .Fill, .Fill, st, move msg)
+        v.row("at", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            words(mut v, "sign", text, UI, TEXT, c.soft, .Fixed { pt: width_of(text.char_count(), UI) + 1.0 }, 20.0)
+        }
+    }
+}
+
+priv fn rule_h(mut v: ui.View<typeo.app.Msg>, key: str, c: Ink) { let st = v.style(ui.Style { bg: .Some(c.line) }); v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style: st }) }
+priv fn rule_v(mut v: ui.View<typeo.app.Msg>, key: str, c: Ink) { let st = v.style(ui.Style { bg: .Some(c.line) }); v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: st }) }
+priv fn gap_w(mut v: ui.View<typeo.app.Msg>, key: str, w: f32) { v.spacer(key, .Fixed { pt: w }, .Fixed { pt: 1.0 }) }
+priv fn gap_h(mut v: ui.View<typeo.app.Msg>, key: str, h: f32) { v.spacer(key, .Fixed { pt: 1.0 }, .Fixed { pt: h }) }
+
+pub fn draw(d: Desk, mut v: ui.View<typeo.app.Msg>) {
+    let a: view typeo.app.App = d.app
+    let c = inks(a.dark)
+    let root = v.style(ui.Style { bg: .Some(c.page) })
+    let hint: Option<(str, str, f32)> = .None
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.row("desk", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let cols = a.cols()
+            if cols == 2 { rail(d, c, mut v); rule_v(mut v, "rail-edge", c) }
+            if cols >= 1 { list(d, c, mut v); rule_v(mut v, "list-edge", c) }
+            v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                hint = toolbar(d, c, mut v)
+                if a.find_open { find_bar(a, c, mut v) }
+                v.stack("sheet", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    page(d, c, mut v)
+                    status(a, c, mut v)
+                }
+            }
+        }
+        if a.panel is .None && !a.dragging && a.hinting { if hint is .Some(h) { let (text, keys, x) = h; hint_box(c, mut v, text, keys, x, a.win_w) } }
+        panels(d, c, mut v)
+        if !a.toast.is_empty() { toast(d, c, mut v) }
+        if a.asking { ask(d, c, mut v) }
+        for i in 0..3u64 { blood(d, mut v, i) }
+    }
+    // An open panel takes the keyboard, so it sets these itself.
+    if (a.panel is .None | .Word) && !a.asking { keys(a, mut v) }
+}
+
+/// Lays one picture of blood over the window. The pointer goes through it.
+priv fn blood(d: Desk, mut v: ui.View<typeo.app.Msg>, i: u64) {
+    let .Some(g) = d.gore[i] else { return }
+    let (id, at) = g
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col_ix(i, ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        v.decorative()
+        gap_h(mut v, "above", at.y)
+        v.row("across", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            gap_w(mut v, "before", at.x)
+            v.image("ink", ui.Size { w: at.w, h: at.h }, id)
+        }
+    }
+}
+
+priv fn keys(a: typeo.app.App, mut v: ui.View<typeo.app.Msg>) {
+    let cmd = ui.Mods { cmd: true }
+    let both = ui.Mods { cmd: true, shift: true }
+    v.key(.Char { ch: 'n' }, cmd, .New)
+    v.key(.Char { ch: 'p' }, cmd, .Show { panel: .Quick })
+    v.key(.Char { ch: 'o' }, cmd, .Show { panel: .Quick })
+    v.key(.Char { ch: 'f' }, cmd, .OpenFind)
+    v.key(.Char { ch: 'f' }, both, .FocusSearch)
+    v.key(.Char { ch: 'g' }, cmd, .FindStep { back: false })
+    v.key(.Char { ch: 'g' }, both, .FindStep { back: true })
+    v.key(.Char { ch: '\\' }, cmd, .Flip { which: .Sidebar })
+    v.key(.Char { ch: 'd' }, both, .Flip { which: .Focus })
+    v.key(.Char { ch: 'j' }, both, .Flip { which: .Dark })
+    v.key(.Char { ch: 'e' }, both, .ExportHtml)
+    v.key(.Char { ch: 's' }, cmd, .Beat)
+    v.key(.Backspace, both, .Trash)
+    let far = ui.Mods { cmd: true, opt: true }
+    v.key(.Down, far, .Step { down: true })
+    v.key(.Up, far, .Step { down: false })
+    v.key(.Char { ch: '=' }, cmd, .Nudge { which: .Size, up: true })
+    v.key(.Char { ch: '-' }, cmd, .Nudge { which: .Size, up: false })
+    v.key(.Escape, ui.Mods {}, .Escape)
+    if a.panel is .Quick {
+        v.key(.Down, ui.Mods {}, .QuickMove { down: true })
+        v.key(.Up, ui.Mods {}, .QuickMove { down: false })
+        v.key(.Enter, ui.Mods {}, .QuickPick)
+    } else if a.find_open && !a.focused {
+        v.key(.Enter, ui.Mods {}, .FindStep { back: false })
+        v.key(.Enter, ui.Mods { shift: true }, .FindStep { back: true })
+    }
+}
+
+// ---- First column ----------------------------------------------------------------------------------
+
+priv fn rail(d: Desk, c: Ink, mut v: ui.View<typeo.app.Msg>) {
+    let a: view typeo.app.App = d.app
+    v.col("rail", ui.Box { w: .Fixed { pt: typeo.app.RAIL - 1.0 }, h: .Fill, pad: ui.Insets { left: 13.0, top: 54.0, right: 12.0, bottom: 14.0 } }) { mut v =>
+        v.row("brand", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.decorative()
+            gap_w(mut v, "in", LABEL_IN)
+            if d.piece(.Poster) is .Some(p) { v.image("name", ui.Size { w: p.w, h: p.h }, p.id) } else { gap_h(mut v, "name", 30.0) }
+        }
+        gap_h(mut v, "under-name", 26.0)
+        places(d, c, mut v)
+    }
+}
+
+/// How far a torn label sticks out to the left of its word, so words stay in one line.
+priv const LABEL_IN: f32 = 7.0
+
+/// The places to look for notes. The first column shows them, or a panel when that column is hidden.
+priv fn places(d: Desk, c: Ink, mut v: ui.View<typeo.app.Msg>) {
+    let a: view typeo.app.App = d.app
+    nav(d, c, mut v, "all", .All, a.shelf.count(.All))
+    nav(d, c, mut v, "todos", .Todos, open_tasks(a))
+    nav(d, c, mut v, "untagged", .Untagged, a.shelf.count(.Untagged))
+    nav(d, c, mut v, "trash", .Trash, a.shelf.count(.Trash))
+    gap_h(mut v, "above-tags", 22.0)
+    v.row("tags-line", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 } }) { mut v =>
+        gap_w(mut v, "in", LABEL_IN)
+        words(mut v, "title", "TAGS", 15.0, SIGN, c.ink, .Fill, 22.0)
+    }
+    if a.tags.is_empty() {
+        v.row("no-tags", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 } }) { mut v =>
+            gap_w(mut v, "in", LABEL_IN)
+            words(mut v, "text", "Type #word in a note", 11.0, TEXT, c.faint, .Fill, 20.0)
+        }
+        return
+    }
+    let tall = if a.cols() == 2 { ui.Sizing.Fill } else { ui.Sizing.Fixed { pt: if a.tags.len() > 9 { 234.0 } else { a.tags.len().to_f32() * 26.0 } } }
+    v.scroll("tags", ui.Box { w: .Fill, h: tall }) { mut v =>
+        for i in 0..a.tags.len() {
+            let (name, count) = a.tags[i]
+            let depth: u64 = 0
+            for k in 0..name.len() { if name.byte(k) == '/' { depth += 1 } }
+            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 26.0 } }) { mut v =>
+                if depth > 0 { gap_w(mut v, "in", depth.to_f32() * 12.0) }
+                nav(d, c, mut v, "tag", .Tag { name: name.clone() }, count)
+            }
+        }
+    }
+}
+
+priv fn open_tasks(a: typeo.app.App) -> u64 {
+    let n: u64 = 0
+    for note in a.shelf.notes { if !note.trashed { for t in note.tasks { if !t.done { n += 1 } } } }
+    n
+}
+
+priv fn nav(d: Desk, c: Ink, mut v: ui.View<typeo.app.Msg>, key: str, move pick: typeo.shelf.Pick, count: u64) {
+    let on = d.app.pick == pick
+    let name = if on { pick_name(pick) } else { place_name(pick) }
+    let chars = name.char_count()
+    let tag = pick is .Tag { .. }
+    let box = v.style(stop(c, c.clear, c.clear))
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, gap: 7.0, style: box }) { mut v =>
+        v.on_click(.Choose { pick: move pick })
+        if on { v.describe(ui.SELECTED, "") }
+        if on { label(d, c, mut v, name) } else {
+            let st = v.style(ui.Style { font: ui.Font.sized(UI, TEXT), color: .Some(c.soft), hover_color: .Some(c.ink), inherit_hover: true, pad: ui.Insets { left: if tag { 0.0 } else { LABEL_IN }, top: 0.0, right: 0.0, bottom: 0.0 } })
+            // Only the sign is red, so the chosen place is the one red word in the column.
+            if tag {
+                v.row("tag-name", ui.Box { w: .Fixed { pt: label_w(chars) }, h: .Fixed { pt: 20.0 } }) { mut v =>
+                    gap_w(mut v, "in", LABEL_IN)
+                    words(mut v, "sign", "#", UI, TEXT, c.red_text, .Fixed { pt: width_of(1, UI) }, 20.0)
+                    v.text_box("name", name[1..name.len()].clone(), .Fill, .Fixed { pt: 20.0 }, st)
+                }
+            } else { v.text_box("name", name, .Fixed { pt: label_w(chars) }, .Fixed { pt: 20.0 }, st) }
+        }
+        words(mut v, "count", "[$count]", 11.0, TEXT, c.faint, .Fixed { pt: 44.0 }, 18.0)
+    }
+}
+
+/// A torn red label with a word on it: the one thing that is chosen.
+priv fn label(d: Desk, c: Ink, mut v: ui.View<typeo.app.Msg>, name: str) {
+    let chars = name.char_count()
+    v.stack("label", ui.Box { w: .Fixed { pt: label_w(chars) }, h: .Fixed { pt: 22.0 } }) { mut v =>
+        if d.piece(.Label { chars, tall: 22, pen: 0 }) is .Some(p) { v.image("torn", ui.Size { w: p.w, h: p.h }, p.id) }
+        let st = v.style(ui.Style { font: ui.Font.sized(UI, STRONG), color: .Some(typeo.skin.color(typeo.skin.on_pen(c.skin, 0, d.app.dark))), pad: ui.Insets { left: LABEL_IN, top: 0.0, right: 0.0, bottom: 0.0 } })
+        v.text_box("name", name, .Fill, .Fill, st)
+    }
+}
+
+// ---- Second column ---------------------------------------------------------------------------------
+
+priv fn list(d: Desk, c: Ink, mut v: ui.View<typeo.app.Msg>) {
+    let a: view typeo.app.App = d.app
+    let w = typeo.app.LIST - 1.0
+    v.col("list", ui.Box { w: .Fixed { pt: w }, h: .Fill }) { mut v =>
+        let lead: f32 = if a.cols() == 1 { 84.0 } else { 14.0 }
+        v.row("search", ui.Box { w: .Fill, h: .Fixed { pt: typeo.app.TOOLBAR - 1.0 }, align: .Center, gap: 6.0, pad: ui.Insets { left: lead, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+            let st = v.style(field(c, c.surface, UI, a.query.value.is_empty()))
+            v.text_field("find", if a.pick is .All { "Search notes" } else { "Search ${clip_text(std.text.lower(place_name(a.pick)), 18)}" }, a.query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style: st }) { move change => .Search { change: move change } }
+            if !a.query.value.is_empty() { sign(c, mut v, "clear", "Clear search", "×", 24.0, 28.0, .ClearSearch) }
+            if a.pick is .Trash {
+                if a.shelf.count(.Trash) > 0 { press(mut v, "empty", "Empty trash", width_of(11, UI) + 4.0, 28.0, TEXT, UI, c.red_text, c.ink, .AskEmpty) }
+            } else { let _ = tool(d, c, mut v, "new", "New note", .New, .New) }
+        }
+        rule_h(mut v, "search-edge", c)
+        // With the first column hidden, this says which notes are listed and opens the others.
+        if a.cols() == 1 {
+            let box = v.style(stop(c, c.clear, c.clear))
+            v.row("place", ui.Box { w: .Fill, h: .Fixed { pt: typeo.app.PLACE_BAR }, style: box, align: .Center, gap: 8.0, pad: ui.Insets { left: 14.0 - LABEL_IN + 2.0, top: 6.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+                v.on_click(.Show { panel: .Places })
+                label(d, c, mut v, pick_name(a.pick))
+                words(mut v, "more", "Change", 11.0, TEXT, c.soft, .Fill, 18.0)
+            }
+        }
+        let items = a.items()
+        if items.is_empty() {
+            v.col("none", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(16.0, 18.0) }) { mut v =>
+                if !a.query.value.is_empty() {
+                    words(mut v, "text", if a.pick is .All { "No notes match" } else { "No match in ${clip_text(place_name(a.pick), 18)}" }, UI, TEXT, c.soft, .Fill, 20.0)
+                    words(mut v, "query", "\"${clip_text(a.query.value, 28)}\"", UI, TEXT, c.ink, .Fill, 26.0)
+                    if !(a.pick is .All) { press(mut v, "every", "Search all notes", width_of(16, UI) + 2.0, 26.0, TEXT, UI, c.red_text, c.ink, .SearchAll) }
+                    press(mut v, "clear", "Clear search", width_of(12, UI) + 2.0, 26.0, TEXT, UI, c.red_text, c.ink, .ClearSearch)
+                    return
+                }
+                let (one, two) = match a.pick {
+                    .Trash => ("The trash is empty.", "")
+                    .Todos => ("No open to-dos.", "Start a line with - [ ] to add one.")
+                    .Untagged => ("Every note has a tag.", "")
+                    _ => ("No notes yet.", "Press + to start one.")
+                }
+                words(mut v, "one", one, UI, TEXT, c.soft, .Fill, 22.0)
+                if !two.is_empty() { words(mut v, "two", two, 11.0, TEXT, c.faint, .Fill, 20.0) }
+            }
+            return
+        }
+        // Only the rows on screen are drawn, so a big folder scrolls as easily as a small one.
+        let y: f32 = 0.0
+        let first: u64 = 0
+        while first < items.len() && y + typeo.app.item_h(items[first]) <= a.list_scroll { y += typeo.app.item_h(items[first]); first += 1 }
+        let end = first
+        let bottom = y
+        while end < items.len() && bottom < a.list_scroll + a.win_h { bottom += typeo.app.item_h(items[end]); end += 1 }
+        v.col("wheel", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.list("rows", ui.Box { w: .Fill, h: .Fill }, ui.ListAt { first, end, anchor: first, top: y - a.list_scroll, sticky: .None, count: items.len() }) { mut v =>
+                for i in first..end {
+                    match items[i] {
+                        .Note { at } => note_row(d, c, mut v, i, a.shelf.notes[at], w)
+                        .Head { at } => {
+                            v.col_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: typeo.app.HEAD_ROW }, pad: ui.Insets { left: 16.0, top: 14.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+                                v.on_click(.Open { name: a.shelf.notes[at].name.clone(), trashed: false })
+                                words(mut v, "name", clip_text(std.text.upper(a.shelf.notes[at].title), 34), 15.0, SIGN, c.ink, .Fill, 20.0)
+                            }
+                        }
+                        .Task { at, task, tall } => {
+                            let t: view typeo.shelf.Task = a.shelf.notes[at].tasks[task]
+                            let name = a.shelf.notes[at].name.clone()
+                            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: typeo.app.item_h(items[i]) }, gap: 4.0, pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+                                // The square is 14 points, but 26 around it can be clicked.
+                                v.stack("tick", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 } }) { mut v =>
+                                    let bare = v.style(stop(c, c.clear, c.surface))
+                                    v.button_box("press", "Mark done: ${t.text}", .Fill, .Fill, bare, .TickTask { name: name.clone(), at: t.at, text: t.text.clone() })
+                                    let id = v.last_id()
+                                    let over = v.is_hovered(id)
+                                    v.col("at", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                        v.decorative()
+                                        let st = v.style(ui.Style { border_w: 1.5, border: .Some(if over { c.red } else { c.faint }) })
+                                        v.rect("square", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: st })
+                                    }
+                                }
+                                let box = v.style(stop(c, c.clear, c.clear))
+                                v.col("open", ui.Box { w: .Fill, h: .Fixed { pt: if tall { 44.0 } else { 26.0 } }, pad: ui.Insets { left: 0.0, top: 3.0, right: 0.0, bottom: 0.0 }, style: box }) { mut v =>
+                                    v.on_click(.OpenAt { name: name.clone(), at: t.at })
+                                    let (one, two) = two_lines(t.text, typeo.app.TASK_ROOM)
+                                    words(mut v, "one", one, UI, TEXT, c.ink, .Fill, 18.0)
+                                    if tall { words(mut v, "two", two, UI, TEXT, c.ink, .Fill, 18.0) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.ListWheel { dy }), _ => .Pass } }
+    }
+}
+
+/// Cuts text to `chars` letters and marks the cut.
+pub fn clip_text(text: str, chars: u64) -> str {
+    if text.char_count() <= chars { return text.clone() }
+    let out: str = ""
+    let n: u64 = 0
+    for ch in text.chars() { if n + 1 >= chars { break }; out.push_char(ch); n += 1 }
+    "${out.trim()}…"
+}
+
+pub fn ago(then_ns: i64, now_ns: i64) -> str {
+    let s = if now_ns > then_ns { (now_ns - then_ns) / 1_000_000_000 } else { 0 }
+    if s < 60 { "now" } else if s < 3600 { "${s / 60}m" } else if s < 86400 { "${s / 3600}h" } else if s < 86400 * 14 { "${s / 86400}d" } else if s < 86400 * 365 { "${s / 604800}w" } else { "${s / 31536000}y" }
+}
+
+priv fn note_row(d: Desk, c: Ink, mut v: ui.View<typeo.app.Msg>, i: u64, n: typeo.shelf.Note, w: f32) {
+    let a: view typeo.app.App = d.app
+    let on = a.trashed == n.trashed && a.name == .Some(n.name.clone())
+    let st = v.style(stop(c, if on { c.surface } else { c.clear }, c.surface))
+    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: typeo.app.NOTE_ROW }, style: st }) { mut v =>
+        v.on_click(.Open { name: n.name.clone(), trashed: n.trashed })
+        if on { v.describe(ui.SELECTED, "") }
+        if on { if d.piece(.Bar) is .Some(p) { v.image("mark", ui.Size { w: p.w, h: p.h }, p.id) } } else { gap_w(mut v, "mark", 6.0) }
+        v.col("text", ui.Box { w: .Fixed { pt: w - 18.0 }, h: .Fill, pad: ui.Insets { left: 10.0, top: 12.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.row("top", ui.Box { w: .Fill, h: .Fixed { pt: 20.0 } }) { mut v =>
+                let done: u64 = 0
+                for t in n.tasks { if t.done { done += 1 } }
+                let when = ago(n.modified_ns, a.wall_ns)
+                let count = if n.tasks.is_empty() { "" } else { "[$done/${n.tasks.len()}] " }
+                let side = "${if n.pinned { "pinned " } else { "" }}$when"
+                let count_w = width_of(count.len(), 10.5)
+                let side_w = count_w + width_of(side.len(), 10.5) + 4.0
+                let room = ((w - 32.0 - side_w) / (UI * ADVANCE)).to_u64()
+                words(mut v, "title", clip_text(n.title, room), UI, if on { STRONG } else { TEXT }, c.ink, .Fill, 18.0)
+                if !count.is_empty() { words(mut v, "count", count, 10.5, TEXT, if n.tasks.len() > done { c.red_text } else { c.faint }, .Fixed { pt: count_w }, 18.0) }
+                words(mut v, "side", side, 10.5, TEXT, c.faint, .Fixed { pt: side_w - count_w }, 18.0)
+            }
+            let room = ((w - 32.0) / (11.0 * ADVANCE)).to_u64()
+            let (one, two) = two_lines(n.preview, room)
+            words(mut v, "one", one, 11.0, TEXT, c.faint, .Fill, 17.0)
+            words(mut v, "two", two, 11.0, TEXT, c.faint, .Fill, 17.0)
+        }
+    }
+}
+
+/// Breaks a preview over two lines at a space.
+pub fn two_lines(text: str, room: u64) -> (str, str) {
+    if text.char_count() <= room { return (text.clone(), "") }
+    let cut: u64 = 0
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < text.len() && n <= room {
+        if text.byte(at) == ' ' { cut = at }
+        at = typeo.edit.after(text, at)
+        n += 1
+    }
+    if cut == 0 { cut = at }
+    (text[0..cut].clone(), clip_text(text[cut..text.len()].trim().clone(), room))
+}
+
+// ---- Toolbar -----------------------------------------------------------------------------------------
+
+/// What each toolbar button says, its keys, and what it does, left to right.
+priv fn tools() -> [(typeo.icon.Icon, str, str, typeo.app.Act); 12] {
+    [
+        (.Bold, "Bold", "⌘B", .Bold)
+        (.Italic, "Italic", "⌘I", .Italic)
+        (.Strike, "Strikethrough", "⇧⌘X", .Strike)
+        (.Code, "Code", "⌘E", .Code)
+        (.Link, "Link", "⌘K", .Link)
+        (.Picture, "Add picture…", "⇧⌘I", .Picture)
+        (.Bullets, "Bulleted list", "⇧⌘L", .Block { to: .Bullet })
+        (.Numbers, "Numbered list", "⇧⌘O", .Block { to: .Number })
+        (.Tasks, "To-do", "⇧⌘T", .Block { to: .Task })
+        (.Quote, "Quote", "⇧⌘U", .Block { to: .Quote })
+        (.Outdent, "Outdent", "⌘[", .Outdent)
+        (.Indent, "Indent", "⌘]", .Indent)
+    ]
+}
+
+/// Whether the toolbar has no room for tool `i`. The More panel lists those instead.
+pub fn folded(a: typeo.app.App, i: u64) -> bool {
+    let w = a.page_w() - (if a.cols() == 0 { 70.0 } else { 0.0 })
+    (w < 730.0 && i >= 10) || (w < 660.0 && (i == 2 || i == 3 || i == 7)) || (w < 560.0 && (i == 5 || i == 9))
+}
+
+priv const TOOL: f32 = 31.0
+priv const PEN_W: f32 = 36.0
+
+/// The room the toolbar needs with the tools it shows now. It must never pass the page's width.
+pub fn tools_w(a: typeo.app.App) -> f32 {
+    let w = (if a.cols() == 0 { 84.0f32 } else { 14.0f32 }) + TOOL * 2.0 + 10.0 + 12.0 + PEN_W * 3.0 + TOOL * 3.0 + 14.0
+    for i in 0..12u64 { if !folded(a, i) { w += TOOL + (if i == 6 || i == 10 { 10.0 } else { 0.0 }) } }
+    w
+}
+
+/// Draws the toolbar and returns the name of the tool under the pointer, with where it is.
+priv fn toolbar(d: Desk, c: Ink, mut v: ui.View<typeo.app.Msg>) -> Option<(str, str, f32)> {
+    let a: view typeo.app.App = d.app
+    let lead: f32 = if a.cols() == 0 { 84.0 } else { 14.0 }
+    let hint: Option<(str, str, f32)> = .None
+    let edge = a.side_w()
+    let seen = v.style(ui.Style { opacity: a.tools_seen() })
+    v.row("tools", ui.Box { w: .Fill, h: .Fixed { pt: typeo.app.TOOLBAR - 1.0 }, align: .Center, style: seen, pad: ui.Insets { left: lead, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
+        let x = edge + lead + TOOL * 0.5
+        if tool(d, c, mut v, "side", "Show or hide columns", .Side, .Flip { which: .Sidebar }) { hint = .Some(("Columns", "⌘\\", x)) }
+        gap_w(mut v, "g0", 10.0)
+        x += TOOL + 10.0
+        if tool(d, c, mut v, "head", "Headings", .Head, .Show { panel: .Heading }) { hint = .Some(("Headings", "⌘1–4", x)) }
+        x += TOOL
+        let all = tools()
+        for i in 0..all.len() {
+            let (icon, name, keys, act) = all[i]
+            if folded(a, i) { continue }
+            if i == 6 || i == 10 { gap_w(mut v, if i == 6 { "g1" } else { "g2" }, 10.0); x += 10.0 }
+            if tool(d, c, mut v, name, name, icon, .Do { act }) { hint = .Some((name.clone(), keys.clone(), x)) }
+            x += TOOL
+        }
+        gap_w(mut v, "g3", 12.0)
+        x += 12.0 + (PEN_W - TOOL) * 0.5
+        for pen in 0..typeo.mark.PENS_SHOWN {
+            let name: str = if pen == 0 { "Blood highlighter" } else if pen == 1 { "Plasma highlighter" } else { "Bone highlighter" }
+            v.stack_ix(pen, ui.Box { w: .Fixed { pt: PEN_W }, h: .Fixed { pt: 30.0 } }) { mut v =>
+                let st = v.style(stop(c, c.clear, c.surface))
+                v.button_box("press", name, .Fill, .Fill, st, .Do { act: .Mark { pen } })
+                let id = v.last_id()
+                // The keys use the pen picked last, so only that one shows them.
+                if v.is_hovered(id) { hint = .Some((name.clone(), if pen == a.pen { "⇧⌘M" } else { "" }, x)) }
+                v.col("at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 3.0, top: 3.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.decorative()
+                    if d.piece(.Label { chars: 2, tall: 24, pen }) is .Some(p) { v.image("torn", ui.Size { w: p.w, h: p.h }, p.id) }
+                }
+                v.row("word", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 11.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.decorative()
+                    words(mut v, "ab", "ab", 11.0, STRONG, typeo.skin.color(typeo.skin.on_pen(c.skin, pen, a.dark)), .Fill, 16.0)
+                }
+            }
+            x += PEN_W
+        }
+        v.space()
+        let right = a.win_w - 14.0 - TOOL * 0.5
+        if tool(d, c, mut v, "find", "Find in note", .Find, if a.find_open { .CloseFind } else { .OpenFind }) { hint = .Some(("Find in note", "⌘F", right - TOOL * 2.0)) }
+        if tool(d, c, mut v, "ink", "Look and ink", .Ink, .Show { panel: .Ink }) { hint = .Some(("Look and ink", "", right - TOOL)) }
+        if tool(d, c, mut v, "more", "Note and folder actions", .More, .Show { panel: .More }) { hint = .Some(("Note and folder actions", "", right)) }
+    }
+    v.on_input { move e => match e.kind { .Move => .Send(.Stir { tools: true }), _ => .Pass } }
+    rule_h(mut v, "tools-edge", c)
+    hint
+}
+
+priv fn find_bar(a: typeo.app.App, c: Ink, mut v: ui.View<typeo.app.Msg>) {
+    let tall = a.find_h() > typeo.app.FIND_BAR
+    v.col("finder", ui.Box { w: .Fill, h: .Fixed { pt: a.find_h() - 1.0 }, justify: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        v.row("first", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, gap: 8.0 }) { mut v =>
+            let want = v.style(field(c, c.surface, UI, a.find.value.is_empty()))
+            v.text_field("want", "Find", a.find, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style: want }) { move change => .Find { change: move change } }
+            let none = a.hits.is_empty() && !a.find.value.is_empty()
+            let count = if a.find.value.is_empty() { "" } else if none { "No matches" } else { "[${a.hit + 1}/${a.hits.len()}]" }
+            words(mut v, "count", count, 11.0, TEXT, if none { c.red_text } else { c.faint }, .Fixed { pt: 74.0 }, 18.0)
+            sign(c, mut v, "back", "Previous match", "↑", 26.0, 28.0, .FindStep { back: true })
+            sign(c, mut v, "on", "Next match", "↓", 26.0, 28.0, .FindStep { back: false })
+            if !tall { swap_part(a, c, mut v) }
+            sign(c, mut v, "close", "Close find", "×", 26.0, 28.0, .CloseFind)
+        }
+        if tall { v.row("second", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, gap: 8.0 }) { mut v => swap_part(a, c, mut v) } }
+    }
+    rule_h(mut v, "finder-edge", c)
+}
+
+priv fn swap_part(a: typeo.app.App, c: Ink, mut v: ui.View<typeo.app.Msg>) {
+    let swap = v.style(field(c, c.surface, UI, a.swap.value.is_empty()))
+    v.text_field("swap", "Replace with", a.swap, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style: swap }) { move change => .Swap { change: move change } }
+    // On two lines, both fields end at the same place.
+    if a.find_h() > typeo.app.FIND_BAR { gap_w(mut v, "even", 12.5) }
+    press(mut v, "one", "Replace", width_of(7, UI) + 6.0, 28.0, TEXT, UI, c.soft, c.ink, .ReplaceOne)
+    press(mut v, "every", "Replace all", width_of(11, UI) + 6.0, 28.0, TEXT, UI, c.soft, c.ink, .ReplaceAll)
+}
+
+// ---- The page ------------------------------------------------------------------------------------------
+
+/// The space a row takes in the list, and how much of it is blank above the ink.
+pub fn cell(p: typeo.lay.Page, i: u64) -> (f32, f32) {
+    let (q, r) = p.order[i]
+    let gap = if r == 0 { p.paras[q].rows[0].y } else { 0.0 }
+    (gap + p.paras[q].rows[r].h, gap)
+}
+
+priv fn page(d: Desk, c: Ink, mut v: ui.View<typeo.app.Msg>) {
+    let a: view typeo.app.App = d.app
+    let w = a.page_w()
+    let h = a.page_h()
+    let shape = a.shape()
+    let clip = v.style(ui.Style { clip_children: true, bg: .Some(c.page) })
+    v.stack("page", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v =>
+        let turns = std.f32.floor(a.scroll / 256.0)
+        let down = (h / 256.0).to_u64() + 2
+        let across = (w / 256.0).to_u64() + 1
+        if !d.paper.is_none() {
+            v.list("paper", ui.Box { w: .Fill, h: .Fill }, ui.ListAt { first: 0, end: down, anchor: 0, top: turns * 256.0 - a.scroll, sticky: .None, count: down }) { mut v =>
+                for i in 0..down {
+                    v.row_ix(i, ui.Box { w: .Fixed { pt: across.to_f32() * 256.0 }, h: .Fixed { pt: 256.0 } }) { mut v =>
+                        for j in 0..across { v.col_ix(j, ui.Box { w: .Fixed { pt: 256.0 }, h: .Fixed { pt: 256.0 } }) { mut v => v.image("tile", ui.Size { w: 256.0, h: 256.0 }, d.paper) } }
+                    }
+                }
+            }
+        }
+        if a.name is .None {
+            v.col("blank", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+                words(mut v, "title", "NO NOTE OPEN", 26.0, SIGN, c.ink, .Fixed { pt: 124.0 }, 36.0)
+                press(mut v, "new", "New note", width_of(8, UI) + 16.0, 28.0, TEXT, UI, c.red_text, c.ink, .New)
+            }
+            return
+        }
+        v.row("column", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            gap_w(mut v, "margin", a.text_x() - typeo.page.PAD)
+            // An edit can shorten the page before the ink for it has been made.
+            let end = if d.first + d.shown.len() < a.page.order.len() { d.first + d.shown.len() } else { a.page.order.len() }
+            if d.first > end { return }
+            let top: f32 = 0.0
+            if d.first < a.page.order.len() {
+                let (q, r) = a.page.order[d.first]
+                let (_, gap) = cell(a.page, d.first)
+                top = a.page.paras[q].y + a.page.paras[q].rows[r].y - gap + typeo.app.TOP_PAD - a.scroll
+            }
+            v.list("rows", ui.Box { w: .Fixed { pt: shape.width + 2.0 * typeo.page.PAD }, h: .Fill }, ui.ListAt { first: d.first, end, anchor: d.first, top, sticky: .None, count: a.page.order.len() }) { mut v =>
+                for i in d.first..end { row(d, c, mut v, i, shape.width) }
+            }
+        }
+        if !a.gory && a.blot_size() is .Some(_) {
+            if !d.drop.is_none() {
+                if a.drop is .Some(b) {
+                    let half = d.drop_side * 0.5
+                    let y = b.y - a.scroll - half
+                    v.col("drop", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        v.decorative()
+                        gap_h(mut v, "above", if y > 0.0 { y } else { 0.0 })
+                        v.row("across", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                            gap_w(mut v, "before", if b.x > half { b.x - half } else { 0.0 })
+                            let st = v.style(ui.Style { opacity: a.blot_fade() })
+                            v.image_styled("ink", ui.Size { w: d.drop_side, h: d.drop_side }, d.drop, st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let dragging = a.dragging
+    v.on_input { move e => hear(move e, dragging) }
+}
+
+priv fn hear(move e: ui.InputEvent, dragging: bool) -> ui.Reply<typeo.app.Msg> {
+    let x = e.x
+    let y = e.y
+    let mods = e.mods
+    let kind = move e.kind
+    match move kind {
+        .Down { button, clicks } => if button == .Left { .Send(.Page { at: .Press { x, y, clicks, shift: mods.shift, cmd: mods.cmd } }) } else { .Pass }
+        .Move => if dragging { .Send(.Page { at: .Drag { x, y } }) } else { .Send(.Stir { tools: false }) }
+        .Up { .. } => .Send(.Page { at: .Lift })
+        .Cancel => .Send(.Page { at: .Lift })
+        .Wheel { dy, .. } => .Send(.Page { at: .Wheel { dy } })
+        // The Mac sends the space bar as a key and never as text. Left alone, it would press what has focus.
+        .Key { key, .. } => if key is .Space && !mods.cmd && !mods.ctrl { .Send(.Page { at: .Text { text: " " } }) } else if typeo.app.page_takes(key, mods) { .Send(.Page { at: .Key { key, mods } }) } else { .Pass }
+        .Text { text } => .Send(.Page { at: .Text { text: move text } })
+        .Composing { text, .. } => .Send(.Page { at: .Compose { text: move text } })
+        .Focus => .Send(.Page { at: .Focus { on: true } })
+        .Blur => .Send(.Page { at: .Focus { on: false } })
+        _ => .Pass
+    }
+}
+
+priv fn row(d: Desk, c: Ink, mut v: ui.View<typeo.app.Msg>, i: u64, width: f32) {
+    let a: view typeo.app.App = d.app
+    let (qi, r) = a.page.order[i]
+    let q: view typeo.lay.Para = a.page.paras[qi]
+    let line: view typeo.lay.Row = q.rows[r]
+    let (h, gap) = cell(a.page, i)
+    let here = a.buf.caret >= q.at && a.buf.caret <= q.at + q.text.len()
+    let st = v.style(ui.Style { opacity: if a.focus && !here { 0.28 } else { 1.0 } })
+    let shown = d.shown[i - d.first]
+    let pad = typeo.page.PAD
+    v.col_ix(i, ui.Box { w: .Fixed { pt: width + 2.0 * pad }, h: .Fixed { pt: h }, style: st }) { mut v =>
+        if q.kind is .Code | .Fence { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(pad, gap, width, h - gap), fill: c.surface }) }
+        // Found words, then the selection, then the caret. The ink is drawn over all of them.
+        for k in a.hit_after(q.at)..a.hits.len() {
+            let at = a.hits[k]
+            if at > q.at + q.text.len() { break }
+            if k == a.hit { mark(mut v, q, line, at, at + a.find.value.len(), gap, 1.5, typeo.skin.color(if a.dark { c.skin.straw } else { c.skin.soft })) }
+            mark(mut v, q, line, at, at + a.find.value.len(), gap, 0.0, typeo.skin.color(c.skin.found))
+        }
+        // The match in use has an outline, so it does not need the selection's red as well.
+        let matched = a.find_open && a.hit < a.hits.len() && a.hits[a.hit] == a.buf.start() && a.buf.end() == a.buf.start() + a.find.value.len()
+        if a.buf.anchor != a.buf.caret && !matched { mark(mut v, q, line, a.buf.start(), a.buf.end(), gap, 0.0, typeo.skin.tint(c.skin.red, if a.focused { 0.34 } else { 0.18 })) }
+        if here && a.focused {
+            let s = a.page.spot(a.buf.caret)
+            if s.row == r && a.composing.is_empty() && a.caret_lit() { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(pad + s.x - 1.0, gap + line.base - line.size * 0.92, 2.0, line.size * 1.2), fill: c.red }) }
+            if s.row == r && !a.composing.is_empty() {
+                let long = width_of(a.composing.char_count(), line.size)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(pad + s.x, gap + line.base + 3.0, long, 1.5), fill: c.red })
+                let _ = v.paint_text(a.composing, ui.PaintText { at: ui.Rect.new(pad + s.x, gap + line.base - line.size, long + 20.0, line.size * 1.4), color: c.red, font: ui.Font.sized(line.size, TEXT) })
+            }
+        }
+        // A picture whose words are selected has a frame.
+        if r == 0 && a.buf.start() <= q.at && a.buf.end() >= q.at + q.text.len() && a.buf.anchor != a.buf.caret {
+            for p in q.pics { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(pad + p.x - 3.0, p.y - 3.0, p.w + 6.0, p.h + 6.0), fill: typeo.skin.tint(c.skin.red, if a.focused { 0.6 } else { 0.3 }) }) }
+        }
+        if gap > 0.0 { if r == 0 && !q.pics.is_empty() { pictures(d, mut v, q, gap) } else { gap_h(mut v, "gap", gap) } }
+        v.stack("line", ui.Box { w: .Fill, h: .Fixed { pt: h - gap } }) { mut v =>
+            if !shown.id.is_none() { v.image("ink", ui.Size { w: shown.w, h: shown.h }, shown.id) }
+            let emoji = false
+            for g in line.glyphs { if g.face == typeo.lay.EMOJI && g.w > 0.0 { emoji = true } }
+            // Emoji are the system's own pictures, laid on top of the ink.
+            if emoji {
+                let side = line.size * 1.4
+                v.stack("emoji", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.decorative()
+                    for j in 0..line.glyphs.len() {
+                        let g = line.glyphs[j]
+                        if g.face != typeo.lay.EMOJI || g.w <= 0.0 { continue }
+                        v.col_ix(j, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                            gap_h(mut v, "above", line.base - line.size * 1.06)
+                            v.row("across", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                gap_w(mut v, "before", pad + g.x + (g.w - side) * 0.5)
+                                v.icon_styled("picture", q.text[g.at..(g.at + g.len)], ui.Size { w: side, h: side }, ui.IconSpec { kind: .Emoji }, ui.StyleId.none())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The pictures of a line, in the space above its words.
+priv fn pictures(d: Desk, mut v: ui.View<typeo.app.Msg>, q: typeo.lay.Para, gap: f32) {
+    let k = d.app.scale
+    v.stack("pictures", ui.Box { w: .Fill, h: .Fixed { pt: gap } }) { mut v =>
+        for j in 0..q.pics.len() {
+            let p: view typeo.lay.Pic = q.pics[j]
+            v.col_ix(j, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                gap_h(mut v, "above", p.y)
+                v.row("across", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    gap_w(mut v, "before", typeo.page.PAD + p.x)
+                    for s in d.prints { if s.url == p.url && s.w == (p.w * k).to_u64() && s.h == (p.h * k).to_u64() && !s.id.is_none() { v.image("print", ui.Size { w: p.w, h: p.h }, s.id); break } }
+                }
+            }
+        }
+    }
+}
+
+priv fn mark(mut v: ui.View<typeo.app.Msg>, q: typeo.lay.Para, line: typeo.lay.Row, from: u64, to: u64, gap: f32, grow: f32, fill: ui.Color) {
+    let end = q.at + q.text.len()
+    if to < q.at || from > end { return }
+    let lo = if from > q.at { from - q.at } else { 0 }
+    let hi = if to > end { q.text.len() } else { to - q.at }
+    // A selected line end shows as a sliver, so empty lines are visible in a selection.
+    let sliver: f32 = if to > end && line.to == q.text.len() { 6.0 } else { 0.0 }
+    let edge: Option<(f32, f32)> = if lo >= hi { Option.Some((line.end, line.end)) } else { line.extent(lo, hi) }
+    if edge is .Some(e) {
+        let (x0, x1) = e
+        if x1 + sliver > x0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(typeo.page.PAD + x0 - grow, gap + 2.0 - grow, x1 - x0 + sliver + 2.0 * grow, line.h - 4.0 + 2.0 * grow), fill }) }
+    }
+}
+
+priv fn status(a: typeo.app.App, c: Ink, mut v: ui.View<typeo.app.Msg>) {
+    v.col("status", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.decorative()
+        v.spacer("above", .Fill, .Fill)
+        let seen = v.style(ui.Style { opacity: if a.unsaved { 1.0 } else { a.tools_seen() } })
+        v.row("line", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, style: seen, pad: ui.Insets.xy(12.0, 5.0) }) { mut v =>
+            v.space()
+            if a.name is .Some(_) {
+                let picked = a.buf.anchor != a.buf.caret
+                let n = a.words()
+                let state = if a.trashed { "in trash" } else if a.unsaved && a.dirty() { "not saved" } else if a.dirty() { "saving" } else { "saved" }
+                let text = "$n ${if n == 1 { "word" } else { "words" }}${if picked { " selected" } else { "" }}  [$state]"
+                let long = width_of(text.len(), 11.0) + 4.0
+                // Words can be read over other words, but not over a picture.
+                let y = a.scroll + a.page_h() - typeo.app.TOP_PAD
+                let covered = false
+                for q in a.page.paras { if q.y > y { break }; for p in q.pics { if q.y + p.y + p.h > y - 30.0 { covered = true } } }
+                let paper = v.style(ui.Style { bg: .Some(if covered { c.page } else { c.clear }) })
+                v.row("paper", ui.Box { w: .Fixed { pt: long + 12.0 }, h: .Fixed { pt: 20.0 }, align: .Center, style: paper, pad: ui.Insets.xy(6.0, 0.0) }) { mut v => words(mut v, "count", text, 11.0, TEXT, if a.unsaved && a.dirty() { c.red_text } else { c.faint }, .Fixed { pt: long }, 18.0) }
+            }
+        }
+    }
+}
+
+// ---- Panels ---------------------------------------------------------------------------------------------
+
+/// A square panel at `x`, `y` in the window. A click anywhere else closes it.
+priv fn panel(d: Desk, mut v: ui.View<typeo.app.Msg>, x: f32, y: f32, body: |mut ui.View<typeo.app.Msg>| -> ()) {
+    // The panel of a word lies on the page like a slip of paper, and the page still hears clicks and keys.
+    let loose = d.app.panel is .Word
+    let over = v.style(if loose { ui.Style {} } else { ui.Style { overlay: true, blocks_input: true } })
+    v.stack("panel", ui.Box { w: .Fill, h: .Fill, style: over }) { mut v =>
+        if !loose {
+            keys(d.app, mut v)
+            let bare = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+            v.rect("away", ui.Box { w: .Fill, h: .Fill, style: bare })
+            v.on_click(.Show { panel: .None })
+        }
+        v.col("place", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            gap_h(mut v, "above", y)
+            v.row("across", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                gap_w(mut v, "before", x)
+                let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
+                let size = panel_size(d.app)
+                let (w, h) = size
+                v.stack("box", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st }) { mut v =>
+                    torn(d, mut v, scrap(size, false))
+                    v.col("inside", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0) }) { mut v => body(mut v) }
+                }
+            }
+        }
+    }
+}
+
+priv fn item(mut v: ui.View<typeo.app.Msg>, c: Ink, key: str, text: str, keys: str, color: ui.Color, move msg: typeo.app.Msg) {
+    let row = v.style(stop(c, c.clear, c.line))
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, style: row, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.on_click(move msg)
+        let st = v.style(ui.Style { font: ui.Font.sized(UI, TEXT), color: .Some(color), hover_color: .Some(c.ink), inherit_hover: true })
+        v.text_box("text", text, .Fill, .Fixed { pt: 20.0 }, st)
+        if !keys.is_empty() { keys_text(mut v, "keys", keys, c.soft, 64.0) }
+    }
+}
+
+priv fn check(d: Desk, mut v: ui.View<typeo.app.Msg>, c: Ink, key: str, text: str, on: bool, which: typeo.app.Toggle) {
+    let row = v.style(stop(c, c.clear, c.line))
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, gap: 5.0, style: row, pad: ui.Insets { left: 4.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+        v.on_click(.Flip { which })
+        v.stack("mark", ui.Box { w: .Fixed { pt: BOX_SIDE }, h: .Fixed { pt: BOX_SIDE } }) { mut v => torn(d, mut v, .Box { on }) }
+        let st = v.style(ui.Style { font: ui.Font.sized(UI, TEXT), color: .Some(if on { c.ink } else { c.soft }), hover_color: .Some(c.ink), inherit_hover: true })
+        v.text_box("text", text, .Fill, .Fixed { pt: 20.0 }, st)
+    }
+    v.describe(if on { ui.CHECKED } else { 0u8 }, if on { "on" } else { "off" })
+}
+
+/// A line drawn with a pen that still rests on it. The two buttons do the same in steps.
+priv fn slide(d: Desk, mut v: ui.View<typeo.app.Msg>, c: Ink, key: str, name: str, value: str, which: typeo.app.Slide) {
+    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: 56.0 }, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.row("words", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center }) { mut v =>
+            words(mut v, "name", name, UI, TEXT, c.soft, .Fill, 20.0)
+            sign(c, mut v, "less", "Less: $name", "-", 26.0, 24.0, .Nudge { which, up: false })
+            let st = v.style(ui.Style { font: ui.Font.sized(UI, TEXT), color: .Some(c.ink), text_align: .Some(.Center) })
+            v.text_box("value", value, .Fixed { pt: 34.0 }, .Fixed { pt: 20.0 }, st)
+            sign(c, mut v, "more", "More: $name", "+", 26.0, 24.0, .Nudge { which, up: true })
+        }
+        v.stack("track", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 } }) { mut v =>
+            torn(d, mut v, track(d.app, which))
+            v.on_drag { e => .Some(.Slide { which, to: (e.x - 5.0) / 236.0 }) }
+        }
+    }
+}
+
+priv fn look_panel(d: Desk, c: Ink, mut v: ui.View<typeo.app.Msg>) {
+    let a: view typeo.app.App = d.app
+    v.row("mode", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 8.0, pad: ui.Insets.xy(5.0, 0.0) }) { mut v =>
+        mode(d, c, mut v, "dark", "Dark", a.dark)
+        mode(d, c, mut v, "light", "Light", !a.dark)
+    }
+    gap_h(mut v, "under-mode", 6.0)
+    slide(d, mut v, c, "bleed", "Bleed", "${(a.bleed * 100.0 + 0.5).to_u64()}", .Bleed)
+    slide(d, mut v, c, "size", "Type size", "${a.size.to_u64()}", .Size)
+    slide(d, mut v, c, "width", "Line width", "${a.width.to_u64()}", .Width)
+    gap_h(mut v, "under-slides", 4.0)
+    check(d, mut v, c, "run", "Fresh ink spreads", a.run, .Run)
+    check(d, mut v, c, "spelling", "Check spelling", a.spelling, .Spell)
+    check(d, mut v, c, "tidy", "Show all Markdown marks", !a.tidy, .Tidy)
+    check(d, mut v, c, "focus", "Fade other paragraphs", a.focus, .Focus)
+    check(d, mut v, c, "typewriter", "Typewriter scrolling", a.typewriter, .Typewriter)
+}
+
+priv fn more_panel(a: typeo.app.App, c: Ink, mut v: ui.View<typeo.app.Msg>) {
+    let all = tools()
+    let some = false
+    for i in 0..all.len() {
+        if !folded(a, i) { continue }
+        let (_, name, keys, act) = all[i]
+        item(mut v, c, name, name, keys, c.ink, .Do { act })
+        some = true
+    }
+    if some { apart(mut v, c, "after-tools") }
+    if a.name is .Some(n) {
+        if a.trashed { item(mut v, c, "restore", "Restore note", "", c.ink, .Restore) } else {
+            item(mut v, c, "pin", if a.shelf.pins.contains(n) { "Unpin" } else { "Pin to top" }, "", c.ink, .Pin)
+            item(mut v, c, "copy", "Duplicate", "", c.ink, .Duplicate)
+            item(mut v, c, "html", "Export as HTML…", "⇧⌘E", c.ink, .ExportHtml)
+            item(mut v, c, "image", "Export as image…", "", c.ink, .ExportImage)
+            item(mut v, c, "clip", "Copy as HTML", "", c.ink, .CopyHtml)
+        }
+        item(mut v, c, "reveal", "Show in Finder", "", c.ink, .Reveal)
+        if !a.trashed { item(mut v, c, "trash", "Move to trash", "⇧⌘⌫", c.red_text, .Trash) }
+        apart(mut v, c, "after-note")
+    }
+    item(mut v, c, "import", "Import files…", "", c.ink, .Import)
+    item(mut v, c, "folder", "Change notes folder…", "", c.ink, .ChooseFolder)
+}
+
+/// Where the panel of a misspelled word goes: under the word, or over it when there is no room below.
+priv fn word_place(a: typeo.app.App) -> (f32, f32) {
+    let s = a.page.spot(a.word.from)
+    let (w, h) = panel_size(a)
+    let x = a.side_w() + a.text_x() + s.x - 24.0
+    let top = a.page_top() + typeo.app.TOP_PAD + s.y - a.scroll
+    let under = top + s.h + 2.0
+    let y = if under + h > a.win_h - 8.0 && top - h > typeo.app.TOOLBAR { top - h - 2.0 } else { under }
+    (if x + w > a.win_w - 10.0 { a.win_w - 10.0 - w } else { x }, y)
+}
+
+priv fn guess_panel(a: typeo.app.App, c: Ink, mut v: ui.View<typeo.app.Msg>) {
+    let n = a.word.guesses.len()
+    if n == 0 { words(mut v, "none", "No similar words.", UI, TEXT, c.soft, .Fill, 24.0) }
+    for i in 0..=n {
+        if i == n { apart(mut v, c, "after-words") }
+        let row = v.style(stop(c, c.clear, c.line))
+        v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, style: row, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            v.on_click(.TakeWord { i })
+            words(mut v, "at", if i == a.word.pick { ">" } else { "" }, UI, STRONG, c.red, .Fixed { pt: 14.0 }, 20.0)
+            let st = v.style(ui.Style { font: ui.Font.sized(UI, TEXT), color: .Some(if i < n { c.ink } else { c.soft }), hover_color: .Some(c.ink), inherit_hover: true })
+            v.text_box("word", if i < n { clip_text(a.word.guesses[i], 21) } else { "Learn spelling" }, .Fill, .Fixed { pt: 20.0 }, st)
+        }
+        if i == a.word.pick { v.describe(ui.SELECTED, "") }
+    }
+}
+
+priv fn panels(d: Desk, c: Ink, mut v: ui.View<typeo.app.Msg>) {
+    let a: view typeo.app.App = d.app
+    let left = a.side_w() + (if a.columns == 0 { 84.0 } else { 12.0 })
+    let y = typeo.app.TOOLBAR + 4.0
+    match a.panel {
+        .None => {}
+        .Places => panel(d, mut v, 10.0, typeo.app.TOOLBAR + typeo.app.PLACE_BAR + 2.0) { mut v => places(d, c, mut v) }
+        .Heading => panel(d, mut v, left + 30.0, y) { mut v =>
+            levels(d, c, mut v)
+        }
+        .Ink => panel(d, mut v, a.win_w - 304.0, y) { mut v => look_panel(d, c, mut v) }
+        .More => panel(d, mut v, a.win_w - 316.0, y) { mut v => more_panel(a, c, mut v) }
+        .Quick => panel(d, mut v, (a.win_w - 520.0) * 0.5, 92.0) { mut v => go_to(a, c, mut v) }
+        .Word => { let (x, y) = word_place(a); panel(d, mut v, x, y) { mut v => guess_panel(a, c, mut v) } }
+    }
+}
+
+priv fn levels(d: Desk, c: Ink, mut v: ui.View<typeo.app.Msg>) {
+    let now = level_now(d.app)
+    for (level, keys) in [(1u64, "⌘1"), (2, "⌘2"), (3, "⌘3"), (4, "⌘4"), (0, "⌘0")] {
+        let to: typeo.edit.Block = if level == 0 { .Body } else { .Heading { level } }
+        let row = v.style(stop(c, c.clear, c.line))
+        v.row(level_name(level), ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, style: row, pad: ui.Insets { left: 1.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+            v.on_click(.Do { act: .Block { to } })
+            choice(d, c, mut v, level_name(level), level == now)
+            v.space()
+            keys_text(mut v, "keys", keys, c.soft, 64.0)
+        }
+        if level == now { v.describe(ui.SELECTED, "") }
+    }
+}
+
+/// The heading level the caret is in. 0 is body text and 9 is none of these.
+priv fn level_now(a: typeo.app.App) -> u64 { let (kind, _) = a.style_here(); match kind { .Heading { level } => level, .Body => 0, _ => 9 } }
+priv fn level_name(level: u64) -> str { match level { 0 => "Body text", 1 => "Title", 2 => "Section", 3 => "Heading", 4 => "Small heading", _ => "" } }
+
+/// A word to choose. The chosen one is on a torn label, as in the first column.
+priv fn choice(d: Desk, c: Ink, mut v: ui.View<typeo.app.Msg>, name: str, on: bool) {
+    if on { label(d, c, mut v, std.text.upper(name)); return }
+    let st = v.style(ui.Style { font: ui.Font.sized(UI, TEXT), color: .Some(c.soft), hover_color: .Some(c.ink), inherit_hover: true, pad: ui.Insets { left: LABEL_IN, top: 0.0, right: 0.0, bottom: 0.0 } })
+    v.text_box("name", name, .Fixed { pt: label_w(name.char_count()) }, .Fixed { pt: 22.0 }, st)
+}
+
+/// One of the two looks.
+priv fn mode(d: Desk, c: Ink, mut v: ui.View<typeo.app.Msg>, key: str, name: str, on: bool) {
+    let row = v.style(stop(c, c.clear, c.clear))
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: row }) { mut v =>
+        v.on_click(if on { .Tick } else { .Flip { which: .Dark } })
+        choice(d, c, mut v, name, on)
+    }
+    if on { v.describe(ui.SELECTED, "") }
+}
+
+/// A line between two groups in a panel.
+priv fn apart(mut v: ui.View<typeo.app.Msg>, c: Ink, key: str) {
+    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: 13.0 }, justify: .Center }) { mut v => rule_h(mut v, "line", c) }
+}
+
+priv fn go_to(a: typeo.app.App, c: Ink, mut v: ui.View<typeo.app.Msg>) {
+    let st = v.style(field(c, c.page, 16.0, a.quick.value.is_empty()))
+    v.text_field("quick", "Go to a note", a.quick, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: st }) { move change => .Quick { change: move change } }
+    gap_h(mut v, "gap", 8.0)
+    if a.quick_list.is_empty() { words(mut v, "none", "No notes match.", UI, TEXT, c.faint, .Fill, 24.0) }
+    for i in 0..a.quick_list.len() {
+        let n: view typeo.shelf.Note = a.shelf.notes[a.quick_list[i]]
+        v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center }) { mut v =>
+            v.on_click(.Open { name: n.name.clone(), trashed: false })
+            words(mut v, "at", if i == a.quick_at { ">" } else { "" }, UI, STRONG, c.red, .Fixed { pt: 18.0 }, 20.0)
+            words(mut v, "title", clip_text(n.title, 54), UI, TEXT, if i == a.quick_at { c.ink } else { c.soft }, .Fill, 20.0)
+            words(mut v, "when", ago(n.modified_ns, a.wall_ns), 11.0, TEXT, c.faint, .Fixed { pt: 30.0 }, 18.0)
+        }
+    }
+}
+
+priv fn toast(d: Desk, c: Ink, mut v: ui.View<typeo.app.Msg>) {
+    let a: view typeo.app.App = d.app
+    let act = offer_name(a)
+    v.col("toast", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.spacer("above", .Fill, .Fill)
+        v.row("across", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 } }) { mut v =>
+            let more = if act.is_empty() { 0.0f32 } else { width_of(act.len(), UI) + 26.0 }
+            let w = toast_w(a)
+            // It sits in the middle of the page, unless it is too wide for that.
+            let x = a.side_w() + (a.page_w() - w) * 0.5
+            if x + w > a.win_w - 10.0 { x = a.win_w - 10.0 - w }
+            gap_w(mut v, "before", if x > 10.0 { x } else { 10.0 })
+            v.stack("box", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 36.0 } }) { mut v =>
+                torn(d, mut v, scrap((w, 36.0), true))
+                v.row("inside", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 17.0, top: 0.0, right: if act.is_empty() { 16.0 } else { 6.0 }, bottom: 0.0 } }) { mut v =>
+                    words(mut v, "text", a.toast, UI, TEXT, c.ink, .Fill, 20.0)
+                    if !act.is_empty() { press(mut v, "act", act, more - 6.0, 28.0, STRONG, UI, c.red_text, c.ink, .TakeOffer) }
+                }
+            }
+        }
+        gap_h(mut v, "below", 34.0)
+    }
+}
+
+priv fn ask(d: Desk, c: Ink, mut v: ui.View<typeo.app.Msg>) {
+    let a: view typeo.app.App = d.app
+    let n = a.shelf.count(.Trash)
+    let over = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.55)) })
+    v.stack("ask", ui.Box { w: .Fill, h: .Fill, style: over }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CancelAsk)
+        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
+            let (w, h) = ASK
+            v.stack("box", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st }) { mut v =>
+                torn(d, mut v, scrap(ASK, false))
+                question(d, c, mut v, n)
+            }
+        }
+    }
+}
+
+priv fn question(d: Desk, c: Ink, mut v: ui.View<typeo.app.Msg>, n: u64) {
+    let a: view typeo.app.App = d.app
+    v.col("inside", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(24.0) }) { mut v =>
+        words(mut v, "title", if n == 1 { "DELETE 1 NOTE IN THE TRASH?" } else { "DELETE $n NOTES IN THE TRASH?" }, 22.0, SIGN, c.ink, .Fill, 30.0)
+        words(mut v, "text", "You can't undo this.", UI, TEXT, c.soft, .Fill, 34.0)
+        v.row("choices", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 18.0 }) { mut v =>
+            v.space()
+            press(mut v, "no", "Cancel", 60.0, 26.0, TEXT, UI, c.soft, c.ink, .CancelAsk)
+            let name = delete_words(a)
+            let w = label_w(name.char_count())
+            v.stack("yes", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 26.0 } }) { mut v =>
+                if d.piece(.Label { chars: name.char_count(), tall: 26, pen: 0 }) is .Some(p) { v.image("torn", ui.Size { w: p.w, h: p.h }, p.id) }
+                let on = typeo.skin.color(typeo.skin.on_pen(c.skin, 0, a.dark))
+                press(mut v, "go", name, w, 26.0, STRONG, UI, on, on, .EmptyTrash)
+            }
+        }
+    }
+}

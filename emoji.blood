@@ -1,0 +1,107 @@
+/// Emoji for exported pictures. The window lets the system draw them; a picture has no window, so
+/// they are read from the system's emoji font, which holds each one as a small PNG.
+namespace typeo.emoji
+
+priv const FONT: str = "/System/Library/Fonts/Apple Color Emoji.ttc"
+/// The size of the drawings to use, in pixels.
+priv const SIDE: u64 = 96
+
+priv fn be(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = v * 256 + b[at + i].to_u64() }
+    v
+}
+
+priv struct Font { cmap: Vec<u8>, sbix: u64, strike: u64 }
+
+/// Finds the letter table and the drawings of the right size, reading only those parts of the file.
+priv fn open(fd: std.os.Fd) -> Option<Font> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = be(std.sys.Fs.read_exact_at(fd, 12, 4)?, 0, 4)
+    let count = be(std.sys.Fs.read_exact_at(fd, first + 4, 2)?, 0, 2)
+    let list = std.sys.Fs.read_exact_at(fd, first + 12, count * 16)?
+    let cmap: (u64, u64) = (0, 0)
+    let sbix: u64 = 0
+    for i in 0..count {
+        let tag = be(list, i * 16, 4)
+        let at = be(list, i * 16 + 8, 4)
+        if tag == 0x636D6170 { cmap = (at, be(list, i * 16 + 12, 4)) }
+        if tag == 0x73626978 { sbix = at }
+    }
+    let (from, len) = cmap
+    if from == 0 || sbix == 0 { return .None }
+    let table = std.sys.Fs.read_exact_at(fd, from, len)?
+    let head = std.sys.Fs.read_exact_at(fd, sbix + 4, 4)?
+    let sizes = be(head, 0, 4)
+    let offsets = std.sys.Fs.read_exact_at(fd, sbix + 8, sizes * 4)?
+    for i in 0..sizes {
+        let strike = sbix + be(offsets, i * 4, 4)
+        if be(std.sys.Fs.read_exact_at(fd, strike, 2)?, 0, 2) == SIDE { return .Some(Font { cmap: move table, sbix, strike }) }
+    }
+    .None
+}
+
+/// The number of the drawing for `c`, or 0. The font lists its letters in runs.
+priv fn glyph(f: Font, c: u64) -> u64 {
+    for i in 0..be(f.cmap, 2, 2) {
+        let at = be(f.cmap, 4 + i * 8 + 4, 4)
+        if be(f.cmap, at, 2) != 12 { continue }
+        for k in 0..be(f.cmap, at + 12, 4) {
+            let run = at + 16 + k * 12
+            if c >= be(f.cmap, run, 4) && c <= be(f.cmap, run + 4, 4) { return be(f.cmap, run + 8, 4) + c - be(f.cmap, run, 4) }
+        }
+    }
+    0
+}
+
+priv fn drawing(fd: std.os.Fd, f: Font, gid: u64, side: u64) -> Option<image.Image> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ends = std.sys.Fs.read_exact_at(fd, f.strike + 4 + gid * 4, 8)?
+    let from = be(ends, 0, 4)
+    let to = be(ends, 4, 4)
+    if to < from + 8 { return .None }
+    let png = std.sys.Fs.read_exact_at(fd, f.strike + from + 8, to - from - 8)?
+    let .Some(full) = (try image.decode(png, image.Caps {})).ok() else { return .None }
+    (try image.resize(full, side.to_u32(), side.to_u32())).ok()
+}
+
+/// Lays every emoji of the note over its picture, where the page left room. One made of several,
+/// such as a family, shows its first part.
+pub fn lay(mut pic: image.Image, page: typeo.lay.Page, scale: f32, margin: f32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let any = false
+    for q in page.paras { for r in q.rows { for g in r.glyphs { if g.face == typeo.lay.EMOJI && g.w > 0.0 { any = true } } } }
+    if !any { return }
+    let fd = std.sys.Fs.open(FONT, .Read)?
+    let done = try lay_from(fd, mut pic, page, scale, margin)
+    std.sys.Fs.close(move fd)?
+    let _ = (move done).ok()
+}
+
+priv fn lay_from(fd: std.os.Fd, mut pic: image.Image, page: typeo.lay.Page, scale: f32, margin: f32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(font) = open(fd)? else { return }
+    for q in page.paras {
+        for r in q.rows {
+            for g in r.glyphs {
+                if g.face != typeo.lay.EMOJI || g.w <= 0.0 { continue }
+                let gid = glyph(font, std.text.decode_char(q.text, g.at).c.to_u64())
+                if gid == 0 { continue }
+                let side = r.size * 1.4
+                let .Some(art) = drawing(fd, font, gid, (side * scale + 0.5).to_u64())? else { continue }
+                stamp(mut pic, art, ((margin + g.x + (g.w - side) * 0.5) * scale).to_u64(), ((margin + q.y + r.y + r.base - r.size * 1.06) * scale).to_u64())
+            }
+        }
+    }
+}
+
+/// Lays one picture on another.
+pub fn stamp(mut pic: image.Image, art: image.Image, left: u64, top: u64) {
+    let w = pic.w.to_u64()
+    let aw = art.w.to_u64()
+    for y in 0..art.h.to_u64() {
+        for x in 0..aw {
+            if left + x >= w || top + y >= pic.h.to_u64() { continue }
+            let from = (y * aw + x) * 4
+            let to = ((top + y) * w + left + x) * 4
+            let a = art.pixels[from + 3].to_u64()
+            for c in 0..3u64 { pic.pixels[to + c] = ((art.pixels[from + c].to_u64() * a + pic.pixels[to + c].to_u64() * (255 - a) + 127) / 255).to_u8() }
+        }
+    }
+}

@@ -1,0 +1,447 @@
+/// A small TrueType reader and glyph rasterizer. It reads the outlines straight from the font file,
+/// so the ink simulation gets real glyph coverage without asking the operating system to draw.
+namespace typeo.font
+
+/// One font file, with the table offsets needed to map, measure and draw its glyphs.
+pub struct Face {
+    data: Vec<u8>
+    units: f32
+    ascent: f32
+    descent: f32
+    long_loca: bool
+    glyphs: u64
+    wide_metrics: u64
+    cmap: u64
+    cmap_format: u64
+    loca: u64
+    glyf: u64
+    hmtx: u64
+    kern: Map<u32, i32>
+}
+
+/// A straight piece of a flattened outline, in pixels with y pointing down.
+@derive(Copy)
+pub struct Edge { x0: f32, y0: f32, x1: f32, y1: f32 }
+
+/// Coverage for one glyph. `left` and `top` place its corner relative to the pen on the baseline.
+pub struct Bitmap {
+    w: u64
+    h: u64
+    left: i64
+    top: i64
+    cover: Vec<u8>
+}
+
+@derive(Copy)
+priv struct Place { a: f32, b: f32, c: f32, d: f32, dx: f32, dy: f32 }
+
+priv const MAX_COMPOSITE_DEPTH: u64 = 5
+priv const MAX_GLYPH_PX: u64 = 2048
+
+priv fn u16_at(d: [u8], at: u64) -> u64 {
+    if at + 2 > d.len() { return 0 }
+    d[at].to_u64() * 256 + d[at + 1].to_u64()
+}
+
+priv fn i16_at(d: [u8], at: u64) -> i64 {
+    let v = u16_at(d, at).to_i64()
+    if v >= 32768 { v - 65536 } else { v }
+}
+
+priv fn u32_at(d: [u8], at: u64) -> u64 { u16_at(d, at) * 65536 + u16_at(d, at + 2) }
+
+priv fn table(d: [u8], base: u64, tag: str) -> u64 {
+    let count = u16_at(d, base + 4)
+    for i in 0..count {
+        let at = base + 12 + i * 16
+        if at + 16 > d.len() { return 0 }
+        let same = true
+        for k in 0..4u64 { if d[at + k] != tag.byte(k) { same = false } }
+        if same { return u32_at(d, at + 8) }
+    }
+    0
+}
+
+/// Parses a TrueType file. Returns `.None` when a table it needs is missing. `index` picks a face
+/// from a collection (`.ttc`) and is ignored for a file with one face.
+pub fn Face.parse(move data: Vec<u8>, index: u64) -> Option<Face> {
+    let d = data.view_of()
+    let packed = d.len() > 16 && d[0] == 't' && d[1] == 't' && d[2] == 'c' && d[3] == 'f'
+    if packed && index >= u32_at(d, 8) { return .None }
+    let base = if packed { u32_at(d, 12 + index * 4) } else { 0 }
+    let head = table(d, base, "head")
+    let hhea = table(d, base, "hhea")
+    let maxp = table(d, base, "maxp")
+    let cmap_table = table(d, base, "cmap")
+    let loca = table(d, base, "loca")
+    let glyf = table(d, base, "glyf")
+    let hmtx = table(d, base, "hmtx")
+    if head == 0 || hhea == 0 || maxp == 0 || cmap_table == 0 || loca == 0 || glyf == 0 || hmtx == 0 { return .None }
+
+    let cmap: u64 = 0
+    let cmap_format: u64 = 0
+    for i in 0..u16_at(d, cmap_table + 2) {
+        let at = cmap_table + u32_at(d, cmap_table + 4 + i * 8 + 4)
+        let format = u16_at(d, at)
+        if format == 12 || (format == 4 && cmap_format != 12) {
+            cmap = at
+            cmap_format = format
+        }
+    }
+    if cmap == 0 { return .None }
+
+    let kern: Map<u32, i32> = Map.new()
+    let kern_table = table(d, base, "kern")
+    if kern_table != 0 && u16_at(d, kern_table) == 0 && u16_at(d, kern_table + 8) / 256 == 0 {
+        let pairs = u16_at(d, kern_table + 10)
+        for i in 0..pairs {
+            let at = kern_table + 18 + i * 6
+            if at + 6 > d.len() { break }
+            kern.insert(u32_at(d, at).to_u32(), i16_at(d, at + 4).to_i32())
+        }
+    }
+    let units = u16_at(d, head + 18).to_f32()
+    if !(units > 0.0) { return .None }
+    let ascent = i16_at(d, hhea + 4).to_f32() / units
+    let descent = 0.0 - i16_at(d, hhea + 6).to_f32() / units
+    let long_loca = i16_at(d, head + 50) != 0
+    let glyphs = u16_at(d, maxp + 4)
+    let wide_metrics = u16_at(d, hhea + 34)
+    .Some(Face { data: move data, units, ascent, descent, long_loca, glyphs, wide_metrics, cmap, cmap_format, loca, glyf, hmtx, kern: move kern })
+}
+
+/// The glyph index for a Unicode scalar, or `0` when the face lacks it.
+pub fn Face.glyph(f: Face, ch: u32) -> u64 {
+    let d = f.data.view_of()
+    let c = ch.to_u64()
+    if f.cmap_format == 12 {
+        let lo: u64 = 0
+        let hi = u32_at(d, f.cmap + 12)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let at = f.cmap + 16 + mid * 12
+            if c < u32_at(d, at) { hi = mid }
+            else if c > u32_at(d, at + 4) { lo = mid + 1 }
+            else { return u32_at(d, at + 8) + (c - u32_at(d, at)) }
+        }
+        return 0
+    }
+    if c > 65535 { return 0 }
+    let seg2 = u16_at(d, f.cmap + 6)
+    let ends = f.cmap + 14
+    let starts = ends + seg2 + 2
+    let deltas = starts + seg2
+    let ranges = deltas + seg2
+    let lo: u64 = 0
+    let hi = seg2 / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if u16_at(d, ends + mid * 2) < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= seg2 / 2 || u16_at(d, starts + lo * 2) > c { return 0 }
+    let delta = u16_at(d, deltas + lo * 2)
+    let range = u16_at(d, ranges + lo * 2)
+    if range == 0 { return (c + delta) % 65536 }
+    let g = u16_at(d, ranges + lo * 2 + range + (c - u16_at(d, starts + lo * 2)) * 2)
+    if g == 0 { 0 } else { (g + delta) % 65536 }
+}
+
+/// Horizontal advance as a fraction of the font size.
+pub fn Face.advance(f: Face, glyph: u64) -> f32 {
+    if f.wide_metrics == 0 { return 0.0 }
+    let i = if glyph < f.wide_metrics { glyph } else { f.wide_metrics - 1 }
+    u16_at(f.data.view_of(), f.hmtx + i * 4).to_f32() / f.units
+}
+
+/// Kerning between two glyphs as a fraction of the font size.
+pub fn Face.kerning(f: Face, left: u64, right: u64) -> f32 {
+    if left > 65535 || right > 65535 { return 0.0 }
+    match f.kern.lookup((left * 65536 + right).to_u32()) {
+        .Some(k) => k.to_f32() / f.units
+        .None => 0.0
+    }
+}
+
+priv fn Place.x(p: Place, x: f32, y: f32) -> f32 { p.a * x + p.c * y + p.dx }
+priv fn Place.y(p: Place, x: f32, y: f32) -> f32 { p.b * x + p.d * y + p.dy }
+
+priv fn push_curve(mut out: Vec<Edge>, x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32) {
+    let bend = (x0 - 2.0 * cx + x1).abs() + (y0 - 2.0 * cy + y1).abs()
+    let want = std.f32.sqrt(bend) * 1.2 + 1.0
+    let n: u64 = if want < 2.0 { 2 } else if want > 24.0 { 24 } else { want.to_u64() }
+    let px = x0
+    let py = y0
+    for i in 1..=n {
+        let t = i.to_f32() / n.to_f32()
+        let u = 1.0 - t
+        let nx = u * u * x0 + 2.0 * u * t * cx + t * t * x1
+        let ny = u * u * y0 + 2.0 * u * t * cy + t * t * y1
+        out.push(Edge { x0: px, y0: py, x1: nx, y1: ny })
+        px = nx
+        py = ny
+    }
+}
+
+priv fn Face.outline(f: Face, glyph: u64, place: Place, depth: u64, mut out: Vec<Edge>) {
+    if glyph >= f.glyphs || depth > MAX_COMPOSITE_DEPTH { return }
+    let d = f.data.view_of()
+    let from = if f.long_loca { u32_at(d, f.loca + glyph * 4) } else { u16_at(d, f.loca + glyph * 2) * 2 }
+    let to = if f.long_loca { u32_at(d, f.loca + glyph * 4 + 4) } else { u16_at(d, f.loca + glyph * 2 + 2) * 2 }
+    if to <= from || f.glyf + to > d.len() { return }
+    let g = f.glyf + from
+    let contours = i16_at(d, g)
+    if contours < 0 {
+        let at = g + 10
+        loop {
+            let flags = u16_at(d, at)
+            let child = u16_at(d, at + 2)
+            at += 4
+            let dx: f32 = 0.0
+            let dy: f32 = 0.0
+            if flags & 1 != 0 {
+                dx = i16_at(d, at).to_f32()
+                dy = i16_at(d, at + 2).to_f32()
+                at += 4
+            } else if at + 2 <= d.len() {
+                let bx = d[at].to_i64()
+                let by = d[at + 1].to_i64()
+                dx = (if bx > 127 { bx - 256 } else { bx }).to_f32()
+                dy = (if by > 127 { by - 256 } else { by }).to_f32()
+                at += 2
+            }
+            let a: f32 = 1.0
+            let b: f32 = 0.0
+            let c: f32 = 0.0
+            let e: f32 = 1.0
+            if flags & 8 != 0 {
+                a = i16_at(d, at).to_f32() / 16384.0
+                e = a
+                at += 2
+            } else if flags & 64 != 0 {
+                a = i16_at(d, at).to_f32() / 16384.0
+                e = i16_at(d, at + 2).to_f32() / 16384.0
+                at += 4
+            } else if flags & 128 != 0 {
+                a = i16_at(d, at).to_f32() / 16384.0
+                b = i16_at(d, at + 2).to_f32() / 16384.0
+                c = i16_at(d, at + 4).to_f32() / 16384.0
+                e = i16_at(d, at + 6).to_f32() / 16384.0
+                at += 8
+            }
+            let inner = Place {
+                a: place.a * a + place.c * b
+                b: place.b * a + place.d * b
+                c: place.a * c + place.c * e
+                d: place.b * c + place.d * e
+                dx: place.x(dx, dy)
+                dy: place.y(dx, dy)
+            }
+            f.outline(child, inner, depth + 1, mut out)
+            if flags & 32 == 0 || at >= d.len() { break }
+        }
+        return
+    }
+    let n_contours = contours.to_u64()
+    if n_contours == 0 { return }
+    let points = u16_at(d, g + 10 + (n_contours - 1) * 2) + 1
+    let at = g + 10 + n_contours * 2
+    at += 2 + u16_at(d, at)
+    let flags: Vec<u8> = Vec.with_capacity(points)
+    while flags.len() < points {
+        if at >= d.len() { return }
+        let fl = d[at]
+        at += 1
+        flags.push(fl)
+        if fl & 8 != 0 {
+            if at >= d.len() { return }
+            let again = d[at].to_u64()
+            at += 1
+            for _ in 0..again { if flags.len() < points { flags.push(fl) } }
+        }
+    }
+    let xs: Vec<f32> = Vec.with_capacity(points)
+    let ys: Vec<f32> = Vec.with_capacity(points)
+    let v: i64 = 0
+    for i in 0..points {
+        let fl = flags[i]
+        if fl & 2 != 0 {
+            if at >= d.len() { return }
+            let step = d[at].to_i64()
+            v = if fl & 16 != 0 { v + step } else { v - step }
+            at += 1
+        } else if fl & 16 == 0 {
+            v += i16_at(d, at)
+            at += 2
+        }
+        xs.push(v.to_f32())
+    }
+    v = 0
+    for i in 0..points {
+        let fl = flags[i]
+        if fl & 4 != 0 {
+            if at >= d.len() { return }
+            let step = d[at].to_i64()
+            v = if fl & 32 != 0 { v + step } else { v - step }
+            at += 1
+        } else if fl & 32 == 0 {
+            v += i16_at(d, at)
+            at += 2
+        }
+        ys.push(v.to_f32())
+    }
+    let first: u64 = 0
+    for c in 0..n_contours {
+        let last = u16_at(d, g + 10 + c * 2)
+        if last >= points || last < first { return }
+        let n = last - first + 1
+        if n >= 2 {
+            // Start on a curve point, or halfway between two control points when there is none.
+            let begin: u64 = 0
+            let found = false
+            for i in 0..n { if !found && flags[first + i] & 1 != 0 { begin = i; found = true } }
+            let sx = xs[first + begin]
+            let sy = ys[first + begin]
+            if !found {
+                sx = (xs[first] + xs[last]) * 0.5
+                sy = (ys[first] + ys[last]) * 0.5
+            }
+            let ox = place.x(sx, sy)
+            let oy = place.y(sx, sy)
+            let px = ox
+            let py = oy
+            let has_control = false
+            let cx: f32 = 0.0
+            let cy: f32 = 0.0
+            let steps = if found { n - 1 } else { n }
+            for k in 0..steps {
+                let i = first + (begin + k + (if found { 1 } else { 0 })) % n
+                let x = place.x(xs[i], ys[i])
+                let y = place.y(xs[i], ys[i])
+                if flags[i] & 1 != 0 {
+                    if has_control { push_curve(mut out, px, py, cx, cy, x, y) }
+                    else { out.push(Edge { x0: px, y0: py, x1: x, y1: y }) }
+                    px = x
+                    py = y
+                    has_control = false
+                } else {
+                    if has_control {
+                        let mx = (cx + x) * 0.5
+                        let my = (cy + y) * 0.5
+                        push_curve(mut out, px, py, cx, cy, mx, my)
+                        px = mx
+                        py = my
+                    }
+                    cx = x
+                    cy = y
+                    has_control = true
+                }
+            }
+            if has_control { push_curve(mut out, px, py, cx, cy, ox, oy) }
+            else { out.push(Edge { x0: px, y0: py, x1: ox, y1: oy }) }
+        }
+        first = last + 1
+    }
+}
+
+/// Adds one edge to a signed-area buffer. A running sum over each row then gives exact coverage.
+priv fn add_edge(mut area: Vec<f32>, w: u64, h: u64, e: Edge) {
+    if e.y0 == e.y1 { return }
+    let (dir, x0, y0, x1, y1): (f32, f32, f32, f32, f32) =
+        if e.y0 < e.y1 { (1.0, e.x0, e.y0, e.x1, e.y1) } else { (0.0 - 1.0, e.x1, e.y1, e.x0, e.y0) }
+    let slope = (x1 - x0) / (y1 - y0)
+    let x = x0
+    let top = std.f32.floor(y0).to_u64()
+    let bottom = std.f32.ceil(y1).to_u64()
+    for row in top..(if bottom < h { bottom } else { h }) {
+        let ry = row.to_f32()
+        let from = if y0 > ry { y0 } else { ry }
+        let until = if y1 < ry + 1.0 { y1 } else { ry + 1.0 }
+        let dy = until - from
+        if dy > 0.0 {
+            let next = x + slope * dy
+            let area_dir = dy * dir
+            let (lo, hi) = if x < next { (x, next) } else { (next, x) }
+            let lo_floor = std.f32.floor(lo)
+            let li = lo_floor.to_u64()
+            let hi_ceil = std.f32.ceil(hi)
+            let ri = hi_ceil.to_u64()
+            let base = row * w
+            if ri <= li + 1 {
+                let mid = 0.5 * (x + next) - lo_floor
+                area[base + li] += area_dir * (1.0 - mid)
+                area[base + li + 1] += area_dir * mid
+            } else {
+                let s = 1.0 / (hi - lo)
+                let lf = lo - lo_floor
+                let a0 = 0.5 * s * (1.0 - lf) * (1.0 - lf)
+                let rf = hi - hi_ceil + 1.0
+                let am = 0.5 * s * rf * rf
+                area[base + li] += area_dir * a0
+                if ri == li + 2 {
+                    area[base + li + 1] += area_dir * (1.0 - a0 - am)
+                } else {
+                    let a1 = s * (1.5 - lf)
+                    area[base + li + 1] += area_dir * (a1 - a0)
+                    for i in (li + 2)..(ri - 1) { area[base + i] += area_dir * s }
+                    let a2 = a1 + (ri - li - 3).to_f32() * s
+                    area[base + ri - 1] += area_dir * (1.0 - a2 - am)
+                }
+                area[base + ri] += area_dir * am
+            }
+            x = next
+        }
+    }
+}
+
+/// Draws a glyph at `px` pixels per em. `slant` shears it to the right for faces with no italic.
+pub fn Face.rasterize(f: Face, glyph: u64, px: f32, slant: f32) -> Bitmap {
+    let edges: Vec<Edge> = []
+    let k = px / f.units
+    f.outline(glyph, Place { a: k, b: 0.0, c: k * slant, d: 0.0 - k, dx: 0.0, dy: 0.0 }, 0, mut edges)
+    fill(edges)
+}
+
+/// Adds a closed ring of points to `out`. Reverse the order to cut a hole.
+pub fn ring(points: [(f32, f32)], mut out: Vec<Edge>) {
+    let n = points.len()
+    for i in 0..n {
+        let (x0, y0) = points[i]
+        let (x1, y1) = points[(i + 1) % n]
+        out.push(Edge { x0, y0, x1, y1 })
+    }
+}
+
+/// Fills closed outlines with exact edge coverage.
+pub fn fill(edges: Vec<Edge>) -> Bitmap {
+    if edges.is_empty() { return Bitmap { w: 0, h: 0, left: 0, top: 0, cover: [] } }
+    let min_x = edges[0].x0
+    let max_x = edges[0].x0
+    let min_y = edges[0].y0
+    let max_y = edges[0].y0
+    for e in edges {
+        if e.x1 < min_x { min_x = e.x1 }
+        if e.x1 > max_x { max_x = e.x1 }
+        if e.y1 < min_y { min_y = e.y1 }
+        if e.y1 > max_y { max_y = e.y1 }
+    }
+    let left = std.f32.floor(min_x)
+    let top = std.f32.floor(min_y)
+    let w = (std.f32.ceil(max_x) - left).to_u64() + 2
+    let h = (std.f32.ceil(max_y) - top).to_u64() + 1
+    if w > MAX_GLYPH_PX || h > MAX_GLYPH_PX { return Bitmap { w: 0, h: 0, left: 0, top: 0, cover: [] } }
+    let area: Vec<f32> = Vec.with_capacity(w * h)
+    for _ in 0..(w * h) { area.push(0.0) }
+    for e in edges {
+        add_edge(mut area, w, h, Edge { x0: e.x0 - left, y0: e.y0 - top, x1: e.x1 - left, y1: e.y1 - top })
+    }
+    let cover: Vec<u8> = Vec.with_capacity(w * h)
+    for row in 0..h {
+        let sum: f32 = 0.0
+        for col in 0..w {
+            sum += area[row * w + col]
+            let a = sum.abs()
+            cover.push(((if a > 1.0 { 1.0 } else { a }) * 255.0 + 0.5).to_u8())
+        }
+    }
+    Bitmap { w, h, left: left.to_i64(), top: top.to_i64(), cover: move cover }
+}

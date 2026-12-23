@@ -1,0 +1,26 @@
+/// Checks on how ink runs into the paper.
+namespace typeo.ink
+
+test "extra ink bleeds further, and always in the letter's own color" {
+    let g = Grain.new(7)
+    let own = Rgb { r: 20, g: 20, b: 20 }
+    let flow = Flow { inks: [own, own, own, own, own, own, own, own, own], weights: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], fresh: Rgb { r: 200, g: 20, b: 40 }, bleed: 0.5, thirst: 1.0 }
+    let sums: Vec<u64> = []
+    for load in [0.0f32, 1.0f32] {
+        let s = Sheet.new()
+        s.reset(60, 40)
+        s.bar(28, 32, 8, 32, 1.0)
+        s.wet(0, 60, 2.5)
+        if load > 0.0 { s.flood(0, 60, load) }
+        let out: Vec<u8> = []
+        s.soak(g, flow, 0, 0, mut out)
+        let sum: u64 = 0
+        for i in 0..(out.len() / 4) {
+            sum += out[i * 4 + 3].to_u64()
+            // Dry black ink has no red in it, near the letter or far from it.
+            assert out[i * 4] == out[i * 4 + 1] && out[i * 4] == out[i * 4 + 2]
+        }
+        sums.push(sum)
+    }
+    assert sums[1] > sums[0]
+}

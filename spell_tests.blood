@@ -1,0 +1,42 @@
+namespace typeo.spell
+
+priv fn found(line: str, tongue: str) -> Vec<str> needs { Speller } {
+    let out: Vec<str> = []
+    for m in misses(line, tongue) { out.push(line[m.from..m.to].clone()) }
+    out
+}
+
+test "bytes and 16-bit units agree, whatever the letters" {
+    let s = "aé🩸b"
+    for (byte, units) in [(0u64, 0u64), (1, 1), (3, 2), (7, 4), (8, 5)] { assert units_at(s, byte) == units && byte_at(s, units) == byte }
+    assert byte_at(s, 99) == s.len()
+}
+
+test "misspelled words are found where they stand, after accents and emoji too" {
+    provide { Speller } {
+        assert found("Zoë 🩸 has a smal typpo", "en") == ["smal", "typpo"]
+        assert found("The nurse definately has to recieve it", "en") == ["definately", "recieve"]
+        // "teh" is tea in Indonesian, and "and" is a duck in Danish.
+        assert found(" and teh lab", "en") == ["teh"] && found("call teh lab", "en") == ["teh"]
+        assert guesses("Zoë 🩸 has a smal typpo", Miss { from: 16, to: 20 }, "en", 5).contains("small")
+        for fine in ["Type O positive", "Fridge notes", "The door shelf is full again.", "Buy milk", "Dr. Who called at 9pm", ""] { assert found(fine, "en").is_empty() }
+    }
+}
+
+test "a line in another language is read in that language" {
+    provide { Speller } {
+        assert found("Das ist ein schöner Tag und ich gehe nach Hause.", "en").is_empty()
+        assert found("C'est une belle journée, n'est-ce pas mon ami?", "en").is_empty()
+        assert tongue_of("The quick brown fox jumps over the lazy dog, and then it sleeps.") == "en"
+        // A language with no dictionary must not mark every word, and must not stop the check.
+        let _ = found("smal", "xx")
+    }
+}
+
+test "code, tags, addresses and Markdown marks are not read as words" {
+    for (line, want) in [("**bold** `qwik` #tagg", "  bold              "), ("see https://a.bc/qwik ok", "see                   ok"), ("![a pic](qwik.png) x", "  a pic            x"), ("- [ ] task", "      task")] {
+        let got = typeo.mark.hush(line, typeo.mark.read(line, false), true)
+        assert got.len() == line.len() && got.trim() == want.trim()
+    }
+    assert typeo.edit.words(typeo.mark.hush("![a pic](qwik.png) [two words](https://a.b/c)", typeo.mark.read("![a pic](qwik.png) [two words](https://a.b/c)", false), false)) == 4
+}

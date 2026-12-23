@@ -1,0 +1,405 @@
+/// Everything that reads or writes notes on disk for the running app.
+namespace typeo.work
+
+const WELCOME: str = "# Type O\n\nA markdown editor that bleeds. Every letter you type lands wet, runs into the paper, and dries. The faster you type, the more it bleeds.\n\n## Try it\n\n- [x] Open Type O\n- [ ] Type calmly here, then type fast\n- [ ] Press and hold the mouse on the page. The pen leaks.\n- [ ] Pick some words and press **B**, *I* or a ==highlighter==\n- [ ] Press `⌘P` to jump to another note\n\n## What it does\n\n- Three highlighters: ==blood==, ==🟡plasma== and ==⚪bone==\n- Pictures: paste one, or press `⇧⌘I`\n- Links such as [blood-lang.org](https://blood-lang.org). Hold ⌘ and click to open one.\n- Tags such as #welcome, typed anywhere. They fill the left column.\n- To-dos from every note, together under **To-dos**\n\n1. Notes are plain `.md` files in a folder you choose\n2. Nothing leaves your Mac\n\n> Ink is a promise the page makes to keep.\n\n```\nfn bleed(ink: Drop) -> Blot\n```\n"
+
+pub fn first_run() -> str { WELCOME.clone() }
+
+/// Reads the folder and opens the note that was open last time.
+pub fn begin(mut a: typeo.app.App) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bad = a.shelf.load()?
+    if a.shelf.notes.is_empty() && a.prefs.get("welcomed") is .None { let _ = a.shelf.create(WELCOME.clone())? }
+    a.prefs.set("welcomed", "1")
+    a.shelf.order()
+    a.relist()
+    note_dir(mut a)?
+    let last = a.prefs.get("open") ?? ""
+    if a.shelf.find(last, false) is .Some(_) { load(mut a, last, false, 0)? } else { open_first(mut a)? }
+    if bad > 0 { a.say(if bad == 1 { "1 file in the folder is not readable text." } else { "$bad files in the folder are not readable text." }) }
+}
+
+priv fn note_dir(mut a: typeo.app.App) needs { std.sys.Fs } fails { std.sys.IoError } {
+    a.dir_ns = std.sys.Fs.stat(a.shelf.dir)?.modified.ns
+}
+
+/// Remembers which words of the open note are heavy. It is only how the page looks, so a disk that
+/// will not take it is no reason to stop, and it does not wait for the disk either.
+priv fn keep_ink(a: typeo.app.App) needs { std.sys.Fs } {
+    let .Some(name) = a.name.clone() else { return }
+    if a.ink_dir.is_empty() { return }
+    let file = typeo.stain.file(a.ink_dir, a.shelf.path(name, a.trashed))
+    if a.buf.heavy.is_empty() { forget_ink(a, name, a.trashed); return }
+    let _ = (try { std.sys.Fs.make_dir_all(a.ink_dir)?; std.sys.Fs.write(file, typeo.shelf.bytes_of(typeo.stain.pack(a.buf.text, a.buf.heavy)))? }).ok()
+}
+
+priv fn forget_ink(a: typeo.app.App, name: str, trashed: bool) needs { std.sys.Fs } {
+    if a.ink_dir.is_empty() { return }
+    let file = typeo.stain.file(a.ink_dir, a.shelf.path(name, trashed))
+    let _ = (try { if std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? } }).ok()
+}
+
+/// Follows a note that got a new name or went into or out of the trash.
+priv fn move_ink(a: typeo.app.App, from: str, was_trashed: bool, to: str, trashed: bool) needs { std.sys.Fs } {
+    if a.ink_dir.is_empty() || (from == to && was_trashed == trashed) { return }
+    let old = typeo.stain.file(a.ink_dir, a.shelf.path(from, was_trashed))
+    let new = typeo.stain.file(a.ink_dir, a.shelf.path(to, trashed))
+    let _ = (try { if std.sys.Fs.exists(old)? { std.sys.Fs.rename(old, new)? } }).ok()
+}
+
+priv fn load(mut a: typeo.app.App, name: str, trashed: bool, caret: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = a.shelf.path(name, trashed)
+    let text = typeo.shelf.text_of(path)?
+    a.disk_ns = std.sys.Fs.stat(path)?.modified.ns
+    // An app that writes into the file itself leaves the folder's time alone. Read the list again.
+    if a.shelf.find(name, trashed) is .Some(i) { if a.shelf.notes[i].modified_ns != a.disk_ns { a.dir_ns = 0 } }
+    a.name = .Some(name.clone())
+    a.trashed = trashed
+    let clean = typeo.shelf.plain_ends(text)
+    // The caret starts in the words of the title, not in front of its mark.
+    let at = if caret == 0 { typeo.edit.past_mark(clean, 0) } else { caret }
+    a.load_text(move clean, at)
+    if a.ink_dir.is_empty() { return }
+    let packed = (try { std.sys.Fs.read_text(typeo.stain.file(a.ink_dir, path))? }).ok() ?? ""
+    if !packed.is_empty() { a.buf.heavy = typeo.stain.unpack(a.buf.text, packed) }
+}
+
+/// Opens the top note of the list, or shows an empty page when there is none.
+priv fn open_first(mut a: typeo.app.App) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at: Option<u64> = if a.list.is_empty() { Option.None } else { Option.Some(a.list[0]) }
+    if at is .Some(i) {
+        let name = a.shelf.notes[i].name.clone()
+        let trashed = a.shelf.notes[i].trashed
+        load(mut a, name, trashed, 0)?
+    } else {
+        a.name = .None
+        a.trashed = false
+        a.load_text("", 0)
+    }
+}
+
+/// Writes the open note if it has changed. If another app changed the file too, or the file will not
+/// take the change, the words go into a new note beside it.
+pub fn save(mut a: typeo.app.App) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !a.dirty() { return }
+    let .Some(name) = a.name.clone() else { return }
+    let path = a.shelf.path(name, false)
+    let there = std.sys.Fs.exists(path)?
+    // A file that is no longer text is not ours to write over either.
+    let theirs = there && std.sys.Fs.stat(path)?.modified.ns != a.disk_ns && typeo.shelf.plain_ends((try typeo.shelf.text_of(path)).ok() ?? "\0") != a.buf.text
+    let stuck: Option<std.sys.IoError> = .None
+    if !theirs {
+        stuck = (try { a.disk_ns = a.shelf.save(name, a.buf.text.clone())? }).err()
+        if !there { if stuck is .Some(e) { fail std.sys.IoError { kind: e.kind, path: e.path.clone() } } }
+    }
+    if theirs || stuck is .Some(_) {
+        let mine = a.shelf.free_name("$name mine")?
+        a.disk_ns = a.shelf.save(mine, a.buf.text.clone())?
+        a.name = .Some(mine.clone())
+        a.say("${if theirs { "Another app changed this note." } else { "This note is locked." }} Your version was saved as \"${typeo.desk.clip_text(mine, 28)}\".")
+    }
+    keep_ink(a)
+    a.saved_rev = a.buf.rev
+    a.unsaved = false
+    a.kept_ns = a.now_ns
+    a.relist()
+    note_dir(mut a)?
+}
+
+/// Finishes with the open note: saves it, names it after its title, or drops it if nothing was
+/// ever written in it.
+pub fn leave(mut a: typeo.app.App) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save(mut a)?
+    let .Some(name) = a.name.clone() else { return }
+    if a.trashed || !typeo.shelf.made_up(name) { return }
+    let body = a.buf.text.trim()
+    let path = a.shelf.path(name, false)
+    // The file is still empty if only the title mark and tag of a new note are on the page.
+    let blank = std.sys.Fs.exists(path)? && typeo.shelf.text_of(path)?.trim().is_empty()
+    if blank || (body.is_empty() || body == "#") && std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.modified.ns == a.disk_ns {
+        std.sys.Fs.remove(a.shelf.path(name, false))?
+        forget_ink(a, name, false)
+        if a.shelf.find(name, false) is .Some(i) { let _ = (try a.shelf.notes.remove(i)).ok() }
+        a.name = .None
+    } else {
+        let now = a.shelf.settle_name(name)?
+        move_ink(a, name, false, now, false)
+        a.name = .Some(move now)
+    }
+    a.relist()
+    note_dir(mut a)?
+}
+
+/// Opens the first listed note when the open one is not in the list.
+pub fn match_list(mut a: typeo.app.App) needs { std.sys.Fs } fails { std.sys.IoError } {
+    leave(mut a)?
+    a.relist()
+    if a.name is .Some(name) { for i in a.list { if a.shelf.notes[i].name == name && a.shelf.notes[i].trashed == a.trashed { return } } }
+    open_first(mut a)?
+}
+
+pub fn open(mut a: typeo.app.App, name: str, trashed: bool, at: Option<u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if a.trashed == trashed && a.name == .Some(name.clone()) {
+        if at is .Some(i) { a.buf.place(i, false); a.reveal() }
+        return
+    }
+    leave(mut a)?
+    load(mut a, name, trashed, at ?? 0)?
+}
+
+pub fn new(mut a: typeo.app.App) needs { std.sys.Fs } fails { std.sys.IoError } {
+    leave(mut a)?
+    let name = a.shelf.create("")?
+    if a.pick is .Trash | .Todos { a.pick = .All }
+    a.query.set("")
+    // A note started inside a tag gets that tag.
+    let text: str = if a.pick is .Tag { name: tag } { "# \n\n#$tag\n" } else { "# " }
+    a.disk_ns = std.sys.Fs.stat(a.shelf.path(name, false))?.modified.ns
+    a.name = .Some(move name)
+    a.trashed = false
+    a.load_text(move text, 2)
+    note_dir(mut a)?
+    a.relist()
+}
+
+/// Notices changes made by other apps.
+pub fn check(mut a: typeo.app.App) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Words typed since the check was asked for are saved first.
+    if a.dirty() { return }
+    if a.name.clone() is .Some(name) {
+        let path = a.shelf.path(name, a.trashed)
+        if !std.sys.Fs.exists(path)? {
+            let _ = a.shelf.load()?
+            a.relist()
+            note_dir(mut a)?
+            a.say("\"${typeo.desk.clip_text(name, 36)}\" was moved or deleted by another app.")
+            open_first(mut a)?
+            return
+        }
+        if std.sys.Fs.stat(path)?.modified.ns != a.disk_ns {
+            let caret = a.buf.caret
+            let scroll = a.scroll
+            if (try { load(mut a, name, a.trashed, caret)? }).err() is .Some(_) {
+                let _ = a.shelf.load()?
+                a.relist()
+                note_dir(mut a)?
+                open_first(mut a)?
+                a.say("\"${typeo.desk.clip_text(name, 36)}\" is no longer readable text.")
+                return
+            }
+            a.scroll = scroll
+            a.reveal()
+            a.dir_ns = 0
+        }
+    }
+    if std.sys.Fs.stat(a.shelf.dir)?.modified.ns != a.dir_ns {
+        let _ = a.shelf.load()?
+        note_dir(mut a)?
+        a.relist()
+    }
+}
+
+pub fn trash(mut a: typeo.app.App, on: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if a.trashed == on { return }
+    leave(mut a)?
+    // An empty note is already gone.
+    let .Some(name) = a.name.clone() else { open_first(mut a)?; return }
+    let now = a.shelf.set_trashed(name, on)?
+    move_ink(a, name, !on, now, on)
+    note_dir(mut a)?
+    a.relist()
+    if on { open_first(mut a)?; a.say_with("Note moved to trash.", .PutBack, now) } else {
+        a.pick = .All
+        a.relist()
+        load(mut a, now, false, 0)?
+    }
+}
+
+/// Takes a note back out of the trash and opens it.
+pub fn put_back(mut a: typeo.app.App, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    leave(mut a)?
+    if a.shelf.find(name, true) is .None { a.say("That note is no longer in the trash."); return }
+    let now = a.shelf.set_trashed(name, false)?
+    move_ink(a, name, true, now, false)
+    note_dir(mut a)?
+    a.relist()
+    load(mut a, now, false, 0)?
+}
+
+pub fn empty(mut a: typeo.app.App) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let gone: Vec<str> = []
+    for t in a.shelf.notes { if t.trashed { gone.push(t.name.clone()) } }
+    let n = a.shelf.empty_trash()?
+    for name in gone { forget_ink(a, name, true) }
+    a.relist()
+    if a.trashed { open_first(mut a)? }
+    a.say(if n == 1 { "Deleted 1 note." } else { "Deleted $n notes." })
+}
+
+pub fn duplicate(mut a: typeo.app.App) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save(mut a)?
+    if a.name is .None || a.trashed { return }
+    let name = a.shelf.create(a.buf.text.clone())?
+    a.relist()
+    let ink = a.buf.heavy.clone()
+    open(mut a, name, false, .None)?
+    a.buf.heavy = move ink
+    keep_ink(a)
+}
+
+/// Ticks a to-do from the list, in the open note or in any other.
+///
+/// The list can be older than the note, so the to-do is found again by its words. `at` picks the
+/// nearest one if several say the same.
+pub fn tick(mut a: typeo.app.App, name: str, was: u64, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let open = !a.trashed && a.name == .Some(name.clone())
+    let now = if open { a.buf.text.clone() } else { typeo.shelf.text_of(a.shelf.path(name, false))? }
+    let best: Option<u64> = .None
+    for t in typeo.shelf.describe("", move now, 0, false).tasks {
+        if t.text != text { continue }
+        let far = if t.at > was { t.at - was } else { was - t.at }
+        let old = if best is .Some(b) { if b > was { b - was } else { was - b } } else { std.u64.MAX }
+        if far < old { best = .Some(t.at) }
+    }
+    let .Some(at) = best else { a.say("That to-do has changed. Open the note to see it."); a.relist(); return }
+    if !a.trashed && a.name == .Some(name.clone()) {
+        if a.buf.toggle_task(at) { a.edited_ns = a.now_ns; a.relay(); save(mut a)? }
+        return
+    }
+    let b = typeo.edit.Buffer.open(typeo.shelf.plain_ends(typeo.shelf.text_of(a.shelf.path(name, false))?))
+    if b.toggle_task(at) { let _ = a.shelf.save(name, b.text.clone())?; note_dir(mut a)?; a.relist() }
+}
+
+pub fn import(mut a: typeo.app.App, paths: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    leave(mut a)?
+    let last: str = ""
+    let bad: u64 = 0
+    // One file that is not text does not stop the others.
+    for p in paths { if (try typeo.shelf.text_of(p)).ok() is .Some(text) { last = a.shelf.create(text.clone())? } else { bad += 1 } }
+    note_dir(mut a)?
+    a.pick = .All
+    a.relist()
+    if !last.is_empty() { load(mut a, last, false, 0)? }
+    let n = paths.len() - bad
+    let left = if bad == 0 { "" } else if bad == 1 { " 1 file is not readable text." } else { " $bad files are not readable text." }
+    a.say(if n == 1 { "Imported 1 file.$left" } else { "Imported $n files.$left" })
+}
+
+/// Copies picture files next to the notes and puts them in the open note. A file that is already in
+/// the notes folder is used where it is.
+pub fn add_files(mut a: typeo.app.App, paths: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if a.locked() { return }
+    let urls: Vec<str> = []
+    let bad: u64 = 0
+    for path in paths {
+        if path.starts_with("${a.shelf.dir}/") { urls.push(typeo.picture.address(path[(a.shelf.dir.len() + 1)..path.len()].clone())); continue }
+        let bytes = std.sys.Fs.read(path)?
+        if typeo.picture.size_of(bytes) is .None { bad += 1; continue }
+        let from: u64 = 0
+        for i in 0..path.len() { if path.byte(i) == '/' { from = i + 1 } }
+        urls.push(keep_picture(a, path[from..path.len()].clone(), bytes)?)
+    }
+    a.add_pictures(urls)
+    if bad > 0 { a.say("Type O can show PNG, JPEG, GIF, WebP and BMP pictures.") }
+}
+
+/// Keeps a picture from the clipboard and puts it in the open note.
+pub fn add_png(mut a: typeo.app.App, png: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if a.locked() { return }
+    let url = keep_picture(a, "picture.png", png)?
+    a.add_pictures([url])
+}
+
+/// Writes a picture into the pictures folder under a free name. Returns its address for a note.
+priv fn keep_picture(a: typeo.app.App, name: str, bytes: Vec<u8>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "${a.shelf.dir}/${typeo.picture.FOLDER}"
+    std.sys.Fs.make_dir_all(dir)?
+    let dot = name.len()
+    for i in 0..name.len() { if name.byte(i) == '.' { dot = i } }
+    let free = name.clone()
+    let n: u64 = 2
+    while std.sys.Fs.exists("$dir/$free")? {
+        // The same picture added twice is kept once.
+        if std.slice.eq(std.sys.Fs.read("$dir/$free")?, bytes) { return typeo.picture.address("${typeo.picture.FOLDER}/$free") }
+        free = "${name[0..dot]} $n${name[dot..name.len()]}"
+        n += 1
+    }
+    std.sys.Fs.write("$dir/$free", bytes)?
+    typeo.picture.address("${typeo.picture.FOLDER}/$free")
+}
+
+pub fn move_to(mut a: typeo.app.App, move dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    leave(mut a)?
+    // The new folder has to work before the old one is let go.
+    let next = typeo.shelf.Shelf.new(dir.clone())
+    next.pins = a.shelf.pins.clone()
+    let _ = next.load()?
+    a.prefs.set("folder", dir)
+    a.shelf = move next
+    a.pick = .All
+    begin(mut a)?
+}
+
+// ---- HTML ------------------------------------------------------------------------------------------
+
+/// Turns `==words==` in finished HTML into `<mark>`, leaving code alone.
+pub fn marks(html: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    let code: u64 = 0
+    let n = html.len()
+    while i < n {
+        if html.byte(i) == '<' {
+            let end = i
+            while end < n && html.byte(end) != '>' { end += 1 }
+            let tag = html[i..end]
+            if tag.starts_with("<code") || tag.starts_with("<pre") { code += 1 }
+            if (tag.starts_with("</code") || tag.starts_with("</pre")) && code > 0 { code -= 1 }
+            i = end + 1
+            continue
+        }
+        if code == 0 && i + 4 < n && html.byte(i) == '=' && html.byte(i + 1) == '=' && html.byte(i + 2) != '=' && html.byte(i + 2) != ' ' {
+            let j = i + 2
+            // The closing marks must come before the paragraph ends.
+            let tag = false
+            while j + 1 < n && (tag || !(html.byte(j) == '=' && html.byte(j + 1) == '=')) && html.byte(j) != '\n' {
+                if html.byte(j) == '<' { tag = true }
+                if html.byte(j) == '>' { tag = false }
+                j += 1
+            }
+            if j + 1 < n && html.byte(j) == '=' {
+                let words = html[(i + 2)..j].clone()
+                let pen: u64 = 0
+                for p in 1..typeo.mark.PENS { if words.starts_with(typeo.mark.pen_emoji(p)) { pen = p } }
+                let skip = typeo.mark.pen_emoji(pen).len()
+                out.push(html[from..i])
+                out.push(if pen == 0 || pen == 3 { "<mark>" } else if pen == 1 || pen == 4 { "<mark class=\"plasma\">" } else { "<mark class=\"bone\">" })
+                out.push(words[skip..words.len()])
+                out.push("</mark>")
+                i = j + 2
+                from = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(html[(if from < n { from } else { n })..n])
+    out
+}
+
+pub fn html(text: str) -> str { marks(md.to_html_with(text, md.Options.gfm())) }
+
+/// A whole web page with the same look as the app.
+pub fn web_page(title: str, text: str, dark: bool) -> str {
+    let safe = title.replace("&", "&amp;").replace("<", "&lt;")
+    let s = typeo.skin.of(dark)
+    let css = "body{background:${hex(s.page)};color:${hex(s.ink)};font:15px/1.65 Menlo,monospace;max-width:44em;margin:4em auto;padding:0 2em}h1{font:900 3em/1.1 Impact,sans-serif;text-transform:uppercase;color:${hex(s.red)}}h2{font:700 1.7em/1.2 'DIN Condensed',sans-serif;text-transform:uppercase;letter-spacing:.05em}a{color:${hex(s.red)}}mark{background:${hex(s.red)};color:${hex(typeo.skin.on_pen(s, 0, dark))};font-weight:700;padding:.1em .3em}mark.plasma{background:${hex(s.straw)};color:${hex(s.on_label)}}mark.bone{background:${hex(s.bone)};color:${hex(s.on_label)}}blockquote{border-left:3px solid ${hex(s.red)};margin-left:0;padding-left:1.2em;color:${hex(s.soft)};font-style:italic}img{max-width:100%;height:auto}pre{background:${hex(s.surface)};padding:1em;overflow:auto}hr{border:0;border-top:1px solid ${hex(s.line)}}table{border-collapse:collapse}td,th{border:1px solid ${hex(s.line)};padding:.3em .7em}"
+    "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>$safe</title>\n<style>$css</style>\n</head>\n<body>\n${html(text)}</body>\n</html>\n"
+}
+
+priv fn hex(c: typeo.ink.Rgb) -> str {
+    let digits = "0123456789abcdef"
+    let out: str = "#"
+    for v in [c.r, c.g, c.b] { let n = v.to_u64(); out.push(digits[(n / 16)..(n / 16 + 1)]); out.push(digits[(n % 16)..(n % 16 + 1)]) }
+    out
+}

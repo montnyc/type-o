@@ -1,0 +1,97 @@
+namespace typeo.picture
+
+test "an address on this Mac names a file, and one on the web does not" {
+    assert path_of("/n", "/me", "pictures/a%20b.png") == .Some("/n/pictures/a b.png")
+    assert path_of("/n", "/me", "/x/y.png") == .Some("/x/y.png")
+    assert path_of("/n", "/me", "~/y.png") == .Some("/me/y.png")
+    assert path_of("/n", "/me", "file:///x/y%28.png") == .Some("/x/y(.png")
+    assert path_of("/n", "/me", "50%.png") == .Some("/n/50%.png")
+    for web in ["https://a.b/c.png", "http://a.b/c.png", "//a.b/c.png", "data:image/png;base64,AA", "mailto:x", ""] { assert path_of("/n", "/me", web) is .None }
+}
+
+test "a name comes back from its address, whatever is in it" {
+    for name in ["a b (1).png", "100% <raw>.png", "Zoë 🩸.png"] {
+        assert path_of("/n", "/me", address(name)) == .Some("/n/$name")
+        // The address must not end the link it stands in.
+        let line = "![x](${address(name)})"
+        assert typeo.mark.pictures(line, typeo.mark.read(line, false)) == [address(name)]
+    }
+}
+
+priv fn dot(w: u32, h: u32) -> image.Image {
+    // Only the pixel at the top left is red.
+    let px: Vec<u8> = []
+    for i in 0..(w * h) { px.push(if i == 0 { 255 } else { 0 }); px.push(0); px.push(0); px.push(255) }
+    image.Image { w, h, pixels: move px }
+}
+
+test "a photo taken with the camera on its side is turned upright" {
+    // What each way of holding the camera did to the corner that is the top left of the scene.
+    for (way, x, y) in [(1u64, 0u64, 0u64), (2, 2, 0), (3, 2, 1), (4, 0, 1), (5, 0, 0), (6, 1, 0), (7, 1, 2), (8, 0, 2)] {
+        let p = upright(dot(3, 2), way)
+        assert p.w == (if way >= 5 { 2 } else { 3 })
+        assert p.pixels[(y * p.w.to_u64() + x) * 4] == 255
+    }
+    // The note of how it was held, as a camera writes it, in both byte orders.
+    let head: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xE1, 0, 34, 'E', 'x', 'i', 'f', 0, 0]
+    let big = head.clone()
+    for b in [77u8, 77, 0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0] { big.push(b) }
+    assert held(big) == 6
+    let little = head.clone()
+    for b in [73u8, 73, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0] { little.push(b) }
+    assert held(little) == 8
+    // A file cut short anywhere is upright, and never a crash.
+    for n in 0..big.len() { let _ = held(big[0..n]) }
+}
+
+priv fn thin() -> image.Image {
+    let p = dot(4, 4)
+    for i in 4..16u64 { p.pixels[i * 4 + 3] = 0 }
+    p
+}
+
+test "black lines on nothing get a light ground on the dark page only" {
+    let dark = thin()
+    back(mut dark, typeo.skin.of(true))
+    assert dark.pixels[63] == 255 && dark.pixels[60] > 200
+    let light = thin()
+    back(mut light, typeo.skin.of(false))
+    assert light.pixels[63] == 0
+}
+
+test "a file that is not a picture shows nothing" {
+    let press = typeo.page.Press.new()
+    let look = typeo.page.Look { dark: true, bleed: 0.5, scale: 1.0 }
+    let no: Vec<u8> = [0xFF, 0xD8, 1, 2, 3]
+    assert size_of(no) is .None && print(mut press, no, 20, 20, look) is .None
+    let png = image.png_encode(dot(40, 30))?
+    assert size_of(png) == .Some((40, 30))
+    let px = print(mut press, png, 40, 30, look) ?? []
+    assert px.len() == 40 * 30 * 4
+    // The middle is solid and the very corner is torn away.
+    assert px[(15 * 40 + 20) * 4 + 3] == 255 && px[3] == 0
+}
+
+test "a picture in an exported page keeps its pixels and nothing a camera wrote" {
+    let plain = image.jpeg_encode(dot(8, 6), 90)?
+    let note: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xE1, 0, 46, 'E', 'x', 'i', 'f', 0, 0, 77, 77, 0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0, 'G', 'P', 'S', '-', 'H', 'O', 'M', 'E', '4', '2', '!', '!']
+    let photo = note.clone()
+    for i in 2..plain.len() { photo.push(plain[i]) }
+    // Phones put more after the end of the picture.
+    let tail: Vec<u8> = ['G', 'P', 'S', '-', 'E', 'N', 'D']
+    for b in tail { photo.push(b) }
+    let .Some((mime, out)) = bare(photo) else { assert false; return }
+    assert mime == "image/jpeg" && size_of(out) == .Some((6, 8))
+    for i in 0..(out.len() - 3) { assert !(out[i] == 'G' && out[i + 1] == 'P' && out[i + 2] == 'S') && !(out[i] == 'E' && out[i + 1] == 'x' && out[i + 2] == 'i') }
+    let .Some((kind, clear)) = bare(image.png_encode(thin())?) else { assert false; return }
+    assert kind == "image/png" && size_of(clear) == .Some((4, 4))
+    let .Some((_, big)) = bare(image.png_encode(dot(3000, 2))?) else { assert false; return }
+    assert size_of(big) == .Some((2400, 2))
+}
+
+test "an exported page does not say where files are kept" {
+    provide { std.sys.Host } {
+        let html = "<img src=\"/me/x/gone.png\"><a href=\"file:///x/a%20b.pdf\">x</a><a href=\"~/c.md\">y</a><a href=\"../me/d.md\">z</a><img src=\"pictures/gone.png\"><a href=\"https://a.b/c/d..e\">w</a>"
+        assert embed(html, "/none", "/me") == "<img src=\"gone.png\"><a href=\"a%20b.pdf\">x</a><a href=\"c.md\">y</a><a href=\"d.md\">z</a><img src=\"pictures/gone.png\"><a href=\"https://a.b/c/d..e\">w</a>"
+    }
+}

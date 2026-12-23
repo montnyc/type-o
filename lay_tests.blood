@@ -1,0 +1,104 @@
+namespace typeo.lay
+
+priv fn load() -> Type needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(f) = typeo.font.Face.parse(std.sys.Fs.read("/System/Library/Fonts/Supplemental/Georgia.ttf")?, 0) else { return Type { faces: [], slots: [] } }
+    Type { faces: [move f], slots: [0, 0, 0, 0, 0, 0, 0, 0, 0] }
+}
+
+priv const SAMPLE: str = "# A heading that is long enough to wrap when the page is narrow\n\n- [ ] first **bold** thing to do today, wrapped over lines\n```\ncode here\n```\nPlain words, some 🟢 emoji and ünïcode to finish."
+
+test "an edited page equals a page laid out from scratch" {
+    provide { std.sys.Host } {
+        let t = load()?
+        let shape = Shape { width: 220.0, size: 18.0, tidy: true }
+        let live = Page.new(shape)
+        let b = typeo.edit.Buffer.open(SAMPLE.clone())
+        live.update(t, shape, b.text, 0)
+        for step in 0..160u64 {
+            b.place((step * 37) % (b.text.len() + 1), false)
+            if step % 11 == 10 { b.select((step * 13) % b.text.len(), (step * 29) % b.text.len()) }
+            if step % 11 == 10 { b.delete_back(.Char) } else if step % 5 == 0 { b.newline(false) } else if step % 7 == 0 { b.type_text("```\n") } else { b.type_text("word ") }
+            if step % 9 == 8 { b.undo_last() }
+            live.update(t, shape, b.text, b.caret)
+            let clean = Page.new(shape)
+            clean.update(t, shape, b.text, b.caret)
+            assert live.paras.len() == clean.paras.len()
+            assert live.height == clean.height
+            assert live.order == clean.order
+            assert live.words == clean.words
+            assert live.words == typeo.edit.words(b.text)
+            let from = (step * 17) % b.text.len()
+            let to = (step * 71) % b.text.len()
+            b.select(if from < to { from } else { to }, if from < to { to } else { from })
+            assert live.words_in(b.start(), b.end()) == typeo.edit.words(b.selected())
+            for i in 0..live.paras.len() {
+                assert live.paras[i].at == clean.paras[i].at
+                assert live.paras[i].y == clean.paras[i].y
+                assert live.paras[i].text == clean.paras[i].text
+                assert live.paras[i].open == clean.paras[i].open
+                assert live.paras[i].in_code == clean.paras[i].in_code
+                assert live.paras[i].kind == clean.paras[i].kind
+                assert live.paras[i].rows.len() == clean.paras[i].rows.len()
+            }
+        }
+    }
+}
+
+test "rows cover every byte, stay inside the page, and clicking a caret returns to it" {
+    provide { std.sys.Host } {
+        let t = load()?
+        let shape = Shape { width: 220.0, size: 18.0, tidy: false }
+        let p = Page.new(shape)
+        p.update(t, shape, SAMPLE, 0)
+        for q in p.paras {
+            let at: u64 = 0
+            for r in q.rows {
+                assert r.from == at
+                at = r.to
+                for g in r.glyphs { assert g.x + g.w <= 221.0 || q.text.byte(g.at) == ' ' }
+            }
+            assert at == q.text.len()
+        }
+        let at: u64 = 0
+        while at < SAMPLE.len() {
+            let s = p.spot(at)
+            let q = p.para_at(at)
+            if !unseen(p.paras[q].kind, p.shape.tidy) || at >= p.paras[q].at + p.paras[q].body {
+                assert p.hit(s.x + 0.01, s.y + s.h * 0.5) == at
+            }
+            at = typeo.edit.after(SAMPLE, at)
+        }
+    }
+}
+
+test "a picture stands above its words, never wider than the text, and web pictures stay links" {
+    provide { std.sys.Host } {
+        let t = typeo.proof.load_type()?
+        let shape = Shape { width: 400.0, size: 15.0, tidy: true }
+        let text = "one\n![The fridge](fridge.png)\n![far](https://a.b/c.png)\nend"
+        let p = Page.new(shape)
+        p.update(t, shape, text, 0)
+        assert p.missing == ["fridge.png", "https://a.b/c.png"]
+        let plain = p.height
+        p.missing.clear()
+        p.learn("fridge.png", 1600.0, 800.0)
+        p.learn("https://a.b/c.png", 0.0, 0.0)
+        p.update(t, shape, text, 0)
+        assert p.missing.is_empty() && p.paras[2].pics.is_empty()
+        let pic: view Pic = p.paras[1].pics[0]
+        assert pic.w == 400.0 && pic.h == 200.0 && p.height > plain + 200.0
+        // The words come after the picture, and a click on the picture lands in them.
+        assert p.paras[1].rows[0].y > pic.y + pic.h
+        let at = p.hit(10.0, p.paras[1].y + 100.0)
+        assert at >= p.paras[1].at && at <= p.paras[1].at + p.paras[1].text.len()
+        assert p.spot(p.paras[2].at).y > p.paras[1].y + 200.0
+        // A picture that goes away takes its space with it.
+        p.learn("fridge.png", 0.0, 0.0)
+        p.update(t, shape, text, 0)
+        assert p.height == plain
+        // A very tall one is held to a height that fits a window.
+        p.learn("fridge.png", 100.0, 9000.0)
+        p.update(t, shape, text, 0)
+        assert p.paras[1].pics.is_empty() || p.paras[1].pics[0].h <= 480.0
+    }
+}

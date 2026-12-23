@@ -1,0 +1,240 @@
+/// Finds misspelled words with the Mac's own spelling checker, called straight from Blood. It knows the
+/// user's languages and the words they have taught it, and nothing leaves the Mac.
+namespace typeo.spell
+
+@derive(Copy, Eq)
+@repr(transparent) pub struct Obj { priv raw: u64 }
+
+/// A stretch of a string, counted the way the Mac counts it, in 16-bit units.
+@repr(C) @derive(Copy)
+pub struct Range { at: u64, len: u64 }
+
+pub extern service Speller {
+    fn pool_push() -> Obj = "objc_autoreleasePoolPush"
+    fn pool_pop(p: Obj) = "objc_autoreleasePoolPop"
+    @objc_class("NSString") fn string_class() -> Obj
+    @objc("stringWithUTF8String:") fn string(cls: Obj, s: std.ffi.CStr) -> Option<Obj>
+    @objc("UTF8String") fn letters(s: Obj) -> std.ffi.CStr
+    @objc_class("NSSpellChecker") fn checker_class() -> Obj
+    @objc("sharedSpellChecker") fn shared(cls: Obj) -> Option<Obj>
+    @objc("setAutomaticallyIdentifiesLanguages:") fn set_any_language(c: Obj, yes: bool)
+    @objc("checkSpellingOfString:startingAt:language:wrap:inSpellDocumentWithTag:wordCount:") fn check(c: Obj, s: Obj, from: i64, language: Option<Obj>, wrap: bool, tag: i64, count: Option<Obj>) -> Range
+    @objc("guessesForWordRange:inString:language:inSpellDocumentWithTag:") fn guesses(c: Obj, move at: Range, s: Obj, language: Option<Obj>, tag: i64) -> Option<Obj>
+    @objc("checkString:range:types:options:inSpellDocumentWithTag:orthography:wordCount:") fn read(c: Obj, s: Obj, move all: Range, types: u64, options: Option<Obj>, tag: i64, orthography: Option<Obj>, count: Option<Obj>) -> Obj
+    @objc("resultType") fn kind(r: Obj) -> u64
+    @objc("range") fn range(r: Obj) -> Range
+    @objc("orthography") fn orthography(r: Obj) -> Option<Obj>
+    @objc("dominantLanguage") fn language(o: Obj) -> Obj
+    @objc("availableLanguages") fn available(c: Obj) -> Obj
+    @objc("userPreferredLanguages") fn preferred(c: Obj) -> Obj
+    @objc("containsObject:") fn has(list: Obj, o: Obj) -> bool
+    @objc("firstObject") fn first(list: Obj) -> Option<Obj>
+    @objc("learnWord:") fn learn(c: Obj, word: Obj)
+    @objc("count") fn count(list: Obj) -> u64
+    @objc("objectAtIndexedSubscript:") fn at(list: Obj, i: u64) -> Obj
+}
+
+/// What to look for in a line.
+priv const LANGUAGE: u64 = 1
+priv const WORDS: u64 = 2
+
+/// Where a word stands in its line, in bytes.
+@derive(Copy, Eq, Show)
+pub struct Miss { from: u64, to: u64 }
+
+/// The byte that stands `units` 16-bit units into `s`.
+pub fn byte_at(s: str, units: u64) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() && n < units {
+        let b = s.byte(i)
+        let size: u64 = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+        n += if size == 4 { 2 } else { 1 }
+        i += size
+    }
+    if i > s.len() { s.len() } else { i }
+}
+
+pub fn units_at(s: str, byte: u64) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < byte && i < s.len() {
+        let b = s.byte(i)
+        let size: u64 = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+        n += if size == 4 { 2 } else { 1 }
+        i += size
+    }
+    n
+}
+
+/// Gives `f` the Mac's checker and `text` as one of its strings. Does nothing if there is none.
+priv fn with(text: str, f: (Obj, Obj) -> ()) needs { Speller } {
+    provide { std.mem.Arena } {
+        let pool = Speller.pool_push()
+        if (try std.ffi.CStr.from_str(text)).ok() is .Some(c) {
+            if Speller.string(Speller.string_class(), c) is .Some(s) { if Speller.shared(Speller.checker_class()) is .Some(checker) { f(checker, s) } }
+        }
+        Speller.pool_pop(pool)
+    }
+}
+
+/// The Mac can tell the language of a line of this many words.
+priv const SURE_WORDS: u64 = 6
+
+priv fn text_of(s: Obj) -> str needs { Speller } { (try Speller.letters(s).to_str()).ok() ?? "" }
+
+/// What the Mac makes of a line: its language, or "" when it cannot tell, and the misspelled words.
+priv fn read(c: Obj, s: Obj, line: str, words: bool, mut out: Vec<Miss>) -> str needs { Speller } {
+    let language: str = ""
+    let list = Speller.read(c, s, Range { at: 0, len: units_at(line, line.len()) }, if words { LANGUAGE | WORDS } else { LANGUAGE }, .None, 0, .None, .None)
+    for i in 0..Speller.count(list) {
+        let r = Speller.at(list, i)
+        if Speller.kind(r) == LANGUAGE { if Speller.orthography(r) is .Some(o) { language = text_of(Speller.language(o)) } } else {
+            let at = Speller.range(r)
+            out.push(Miss { from: byte_at(line, at.at), to: byte_at(line, at.at + at.len) })
+        }
+    }
+    if language == "und" { "" } else { language }
+}
+
+/// The language most of a note is in. When the Mac cannot tell, it is the first one the user reads.
+pub fn tongue_of(text: str) -> str needs { Speller } {
+    let out: str = ""
+    with(text) { c, s =>
+        let none: Vec<Miss> = []
+        out = read(c, s, text, false, mut none)
+        if out.is_empty() { if Speller.first(Speller.preferred(c)) is .Some(l) { out = text_of(l) } }
+    }
+    out
+}
+
+/// The misspelled words of a line. The line must have gone through `typeo.mark.hush`. A line too short to
+/// show its language is read in `tongue`, the language of the note.
+pub fn misses(line: str, tongue: str) -> Vec<Miss> needs { Speller } {
+    let out: Vec<Miss> = []
+    with(line) { c, s =>
+        Speller.set_any_language(c, true)
+        // A few words can pass for many languages, so a short line is taken to be in the note's own.
+        let sure = !read(c, s, line, true, mut out).is_empty() && typeo.edit.words(line) >= SURE_WORDS
+        if !sure { if known(c, tongue) is .Some(l) {
+            out.clear()
+            let from: u64 = 0
+            loop {
+                let r = Speller.check(c, s, from.to_i64(), .Some(l), false, 0, .None)
+                // Past the end, the Mac answers with a place that is not one.
+                if r.len == 0 || r.at < from || r.at > line.len() { break }
+                out.push(Miss { from: byte_at(line, r.at), to: byte_at(line, r.at + r.len) })
+                from = r.at + r.len
+            }
+        } }
+    }
+    out
+}
+
+/// The language as the checker names it, if it has a dictionary for it.
+priv fn known(c: Obj, tongue: str) -> Option<Obj> needs { Speller } {
+    // The Mac keeps its own copy of the name.
+    provide { std.mem.Arena } {
+        let .Some(name) = (try std.ffi.CStr.from_str(tongue)).ok() else { return .None }
+        let .Some(l) = Speller.string(Speller.string_class(), name) else { return .None }
+        if Speller.has(Speller.available(c), l) { .Some(l) } else { .None }
+    }
+}
+
+/// Words the writer may have meant, best first.
+pub fn guesses(line: str, miss: Miss, tongue: str, most: u64) -> Vec<str> needs { Speller } {
+    let out: Vec<str> = []
+    with(line) { c, s =>
+        let none: Vec<Miss> = []
+        let own = read(c, s, line, false, mut none)
+        let at = units_at(line, miss.from)
+        if Speller.guesses(c, Range { at, len: units_at(line, miss.to) - at }, s, known(c, if own.is_empty() || typeo.edit.words(line) < SURE_WORDS { tongue } else { own }), 0) is .Some(list) {
+            let n = Speller.count(list)
+            for i in 0..(if n < most { n } else { most }) { let w = text_of(Speller.at(list, i)); if !w.is_empty() { out.push(move w) } }
+        }
+    }
+    out
+}
+
+/// Teaches the Mac a word, for every app.
+pub fn learn(word: str) needs { Speller } { with(word) { c, s => Speller.learn(c, s) } }
+
+/// Checks one line of the page, if it has changed since the last time.
+priv fn check_line(mut a: typeo.app.App, i: u64) needs { Speller } {
+    let q: view typeo.lay.Para = a.page.paras[i]
+    if q.checked == a.spell_rev { return }
+    let line = typeo.mark.hush(q.text, typeo.mark.read(q.text, q.in_code), true)
+    let bad = if line.trim().is_empty() { [] } else { misses(line, a.tongue) }
+    a.page.paras[i].bad = move bad
+    a.page.paras[i].checked = a.spell_rev
+}
+
+/// Whether the open note is one to check.
+pub fn wanted(a: typeo.app.App) -> bool { a.spelling && !a.trashed && a.name is .Some(_) }
+
+priv fn read_tongue(mut a: typeo.app.App) needs { Speller } {
+    if !a.tongue_due { return }
+    a.tongue_due = false
+    let some: str = ""
+    for q in a.page.paras {
+        if some.len() > 4_000 { break }
+        if q.text.len() < 2_000 { some.push(typeo.mark.hush(q.text, typeo.mark.read(q.text, q.in_code), true)); some.push("\n") }
+    }
+    let now = tongue_of(some)
+    if now != a.tongue { a.tongue = move now; a.spell_rev += 1 }
+}
+
+/// Checks the lines on screen, for about `most_us` at a time. Says whether some are left for the next frame.
+pub fn look(mut a: typeo.app.App, most_us: u64) -> bool needs { Speller, std.sys.Clock } {
+    if !wanted(a) { return false }
+    let began = std.sys.Clock.now()
+    read_tongue(mut a)
+    let top = a.scroll - typeo.app.TOP_PAD
+    let bottom = a.scroll + a.page_h()
+    for i in 0..a.page.paras.len() {
+        let q: view typeo.lay.Para = a.page.paras[i]
+        if q.y > bottom { break }
+        if q.y + q.h < top || q.checked == a.spell_rev { continue }
+        if (std.sys.Clock.now() - began) / 1000 > most_us { return true }
+        check_line(mut a, i)
+    }
+    false
+}
+
+/// Shows the words for the misspelled one at `at`.
+pub fn suggest(mut a: typeo.app.App, from: u64, to: u64, first: bool) needs { Speller } {
+    let i = a.page.para_at(from)
+    if i >= a.page.paras.len() { return }
+    let q: view typeo.lay.Para = a.page.paras[i]
+    if to > q.at + q.text.len() || from < q.at { return }
+    let found = guesses(typeo.mark.hush(q.text, typeo.mark.read(q.text, q.in_code), true), Miss { from: from - q.at, to: to - q.at }, a.tongue, MOST_GUESSES)
+    a.show_word(from, to, move found, first)
+}
+
+priv const MOST_GUESSES: u64 = 5
+/// How long the search for the next misspelled word may hold up the window.
+priv const SEARCH_US: u64 = 400_000
+
+/// Goes to the next misspelled word after the caret, round the end of the note, and shows its words.
+pub fn next(mut a: typeo.app.App) needs { Speller, std.sys.Clock } {
+    if !wanted(a) { a.say(if a.trashed { "Notes in the trash are not checked." } else { "Spelling is off. Turn it on under Look and ink." }); return }
+    let began = std.sys.Clock.now()
+    read_tongue(mut a)
+    let n = a.page.paras.len()
+    let start = a.page.para_at(a.buf.end())
+    let picked = a.buf.anchor != a.buf.caret
+    let after = a.buf.end()
+    for step in 0..=n {
+        let i = (start + step) % n
+        if (std.sys.Clock.now() - began) / 1000 > SEARCH_US { a.say("This note is long. Press ⌘; again to look further."); return }
+        check_line(mut a, i)
+        let at = a.page.paras[i].at
+        for m in a.page.paras[i].bad.clone() {
+            if step == 0 && (if picked { at + m.from < after } else { at + m.to < after }) { continue }
+            a.buf.select(at + m.from, at + m.to)
+            suggest(mut a, at + m.from, at + m.to, true)
+            return
+        }
+    }
+    a.say("No misspelled words.")
+}

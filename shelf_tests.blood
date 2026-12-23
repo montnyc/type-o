@@ -1,0 +1,108 @@
+namespace typeo.shelf
+
+test "a note goes from new to named, trashed, restored and searched" {
+    provide { std.sys.MemFs } {
+        let s = Shelf.new("/notes")
+        assert s.load()? == 0
+        let a = s.create("")?
+        assert a == "Untitled"
+        let _ = s.save(a, "# Ink: a *history*\nblue #work/pens\n- [ ] order more\n- [x] rinse")?
+        let named = s.settle_name(a)?
+        assert named == "Ink  a history"
+        let b = s.create("Ink: a history")?
+        assert b == "Ink  a history 2"
+        assert s.load()? == 0
+        assert s.notes.len() == 2
+        let i = s.find(named, false) ?? 99
+        assert s.notes[i].title == "Ink: a history"
+        assert s.notes[i].tasks.len() == 2
+        assert s.count(.Tag { name: "work" }) == 1
+        assert s.count(.Todos) == 1
+        assert s.count(.Untagged) == 1
+        assert s.search(.All, "BLUE ink").len() == 1
+        assert s.search(.All, "ink green").is_empty()
+        let _ = s.set_trashed(named, true)?
+        assert s.load()? == 0
+        assert s.count(.All) == 1
+        assert s.count(.Trash) == 1
+        // The old name is taken again before the note comes back.
+        let _ = s.save(named, "newer")?
+        let back = s.set_trashed(named, false)?
+        assert back == "Ink  a history 3"
+        assert s.load()? == 0
+        assert s.count(.All) == 3
+        assert s.empty_trash()? == 0
+    }
+}
+
+test "file names are safe" {
+    assert file_name("a/b:c") == "a b c"
+    assert file_name("...") == "Untitled"
+    assert !file_name("../../etc").contains("/")
+    assert file_name("") == "Untitled"
+}
+
+test "preferences survive a round trip" {
+    let p = Prefs.parse("a=1\nfolder=/x=y\n")
+    p.set("a", "2")
+    let q = Prefs.parse(p.text())
+    assert (q.get("a") ?? "") == "2"
+    assert (q.get("folder") ?? "") == "/x=y"
+}
+
+test "Windows line ends stay in the file and out of the text" {
+    provide { std.sys.MemFs } {
+        let s = Shelf.new("/notes")
+        assert s.load()? == 0
+        std.sys.Fs.write("/notes/Win.md", bytes_of("# Win\r\n- [ ] one\r\n- [ ] two\r\n"))?
+        assert s.load()? == 0
+        let i = s.find("Win", false) ?? 9
+        assert !s.notes[i].text.contains("\r")
+        assert s.notes[i].tasks[1].at == 16
+        let _ = s.save("Win", "# Win\nnew\n")?
+        assert text_of("/notes/Win.md")? == "# Win\r\nnew\r\n"
+        let _ = s.save("Win", "# Win\nnewer\n")?
+        assert text_of("/notes/Win.md")? == "# Win\r\nnewer\r\n"
+    }
+}
+
+test "only names the app made up are changed" {
+    provide { std.sys.MemFs } {
+        let s = Shelf.new("/notes")
+        assert s.load()? == 0
+        let _ = s.save("Untitled thoughts", "# Groceries")?
+        assert s.settle_name("Untitled thoughts")? == "Untitled thoughts"
+        let _ = s.save("Untitled 2", "# Untitled thoughts and more")?
+        assert s.settle_name("Untitled 2")? == "Untitled thoughts and more"
+    }
+}
+
+test "two notes with one title, and odd names, each get their own file" {
+    provide { std.sys.MemFs } {
+        let s = Shelf.new("/notes")
+        assert s.load()? == 0
+        for title in ["Same", "Same", "100% & <b> 'q' é 🩸", ".hidden", "a\tb", "-rf *"] { let _ = s.create("# $title\nwords")? }
+        assert s.load()? == 0
+        assert s.count(.All) == 6
+        assert s.find("Same", false) is .Some(_) && s.find("Same 2", false) is .Some(_)
+        assert s.find("hidden", false) is .Some(_)
+        // Trashing one leaves the other alone.
+        let _ = s.set_trashed("Same", true)?
+        s.set_pinned("Same", true)
+        assert s.count(.All) == 5 && s.find("Same 2", false) is .Some(_)
+        assert !s.notes[s.find("Same", true) ?? 0].pinned
+    }
+}
+
+test "tags with levels count under their parents" {
+    provide { std.sys.MemFs } {
+        let s = Shelf.new("/notes")
+        assert s.load()? == 0
+        let _ = s.save("a", "#work/plan/q1 #café")?
+        let _ = s.save("b", "#work and #workshop")?
+        let shown: str = ""
+        for pair in s.tags() { let (n, k) = pair; shown.push("$n:$k ") }
+        assert shown == "café:1 work:2 work/plan:1 work/plan/q1:1 workshop:1 "
+        assert s.search(.Tag { name: "work" }, "").len() == 2
+    }
+}

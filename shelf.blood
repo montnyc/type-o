@@ -1,0 +1,345 @@
+/// The folder of notes. Every note is a plain `.md` file, so any other app can open it.
+/// Deleting moves a file into the folder's `.trash`, and only "Empty trash" removes it for good.
+namespace typeo.shelf
+
+pub const TRASH: str = ".trash"
+
+pub struct Task { at: u64, done: bool, text: str }
+
+pub struct Note {
+    /// File name without `.md`. It names the note everywhere in the app.
+    name: str
+    title: str
+    preview: str
+    text: str
+    tags: Vec<str>
+    tasks: Vec<Task>
+    modified_ns: i64
+    pinned: bool
+    trashed: bool
+    /// The file ends its lines the Windows way. `text` never does, and `save` puts them back.
+    crlf: bool = false
+}
+
+@derive(Eq)
+pub enum Pick { All, Todos, Untagged, Trash, Tag { name: str } }
+
+pub struct Shelf {
+    dir: str
+    notes: Vec<Note>
+    /// File names of notes that stay at the top.
+    pins: Vec<str>
+}
+
+priv fn strip(line: str) -> str {
+    let l = typeo.mark.read(line, false)
+    let out: str = ""
+    for sp in l.spans { if sp.flags & typeo.mark.SYNTAX == 0 && sp.to > l.body { out.push(line[(if sp.from < l.body { l.body } else { sp.from })..sp.to]) } }
+    out.trim().clone()
+}
+
+/// Whether a line could be a to-do. It may say yes too often, but never no by mistake.
+priv fn maybe_task(line: str) -> bool {
+    let b: [u8] = line
+    let i: u64 = 0
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+    i + 2 < b.len() && b[i + 2] == '[' && (b[i] == '-' || b[i] == '*' || b[i] == '+')
+}
+
+/// Reads what the sidebar needs out of a note's text.
+pub fn describe(move name: str, move raw: str, modified_ns: i64, trashed: bool) -> Note {
+    let crlf = raw.contains("\r\n")
+    let text = if crlf { plain_ends(raw) } else { move raw }
+    let title: str = ""
+    let preview: str = ""
+    let tasks: Vec<Task> = []
+    let at: u64 = 0
+    let in_code = false
+    for line in text.split("\n") {
+        // Once the title and preview are full, only to-dos and code fences matter.
+        if !title.is_empty() && preview.len() >= 90 && !maybe_task(line) && !typeo.mark.is_fence(line) { at += line.len() + 1; continue }
+        let l = typeo.mark.read(line, in_code)
+        if l.kind is .Fence { in_code = !in_code }
+        if l.kind is .Task { done } { tasks.push(Task { at, done, text: strip(line) }) }
+        if title.is_empty() || preview.len() < 90 {
+            let plain = if l.kind is .Fence | .Rule { "" } else { strip(line) }
+            if !plain.is_empty() {
+                if title.is_empty() { title = move plain } else {
+                    if !preview.is_empty() { preview.push("  ") }
+                    preview.push(plain)
+                }
+            }
+        }
+        at += line.len() + 1
+    }
+    if preview.len() > 160 { preview = preview[0..ui.doc.boundary(preview, 160, .Before)].clone() }
+    let tags = typeo.mark.tags(text)
+    Note { name: move name, title: if title.is_empty() { "New note" } else { move title }, preview: move preview, text: move text, tags: move tags, tasks: move tasks, modified_ns, pinned: false, trashed, crlf }
+}
+
+/// Reads a text file. One that is not UTF-8 text counts as a file that cannot be read.
+pub fn text_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+        std.sys.IoError { kind, path: p } => { fail std.sys.IoError { kind, path: move p } }
+    }
+}
+
+pub fn plain_ends(text: str) -> str { text.replace("\r\n", "\n") }
+
+/// The file a path leads to in the end, so that saving a linked note changes the real file and
+/// does not replace the link.
+priv fn real_path(path: str) -> str needs { std.sys.Fs } {
+    let at = path.clone()
+    for _ in 0..8u64 {
+        let .Some(to) = (try std.sys.Fs.read_link(at)).ok() else { break }
+        if to.starts_with("/") { at = move to } else {
+            let cut = at.len()
+            while cut > 0 && at.byte(cut - 1) != '/' { cut -= 1 }
+            at = "${at[0..cut]}$to"
+        }
+    }
+    at
+}
+
+pub fn bytes_of(text: str) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.filled(text.len(), 0)
+    std.Vec.copy_from_slice(mut bytes, 0, text, 0, text.len())
+    bytes
+}
+
+pub fn Shelf.new(move dir: str) -> Shelf { Shelf { dir: move dir, notes: [], pins: [] } }
+
+pub fn Shelf.path(s: Shelf, name: str, trashed: bool) -> str { if trashed { "${s.dir}/$TRASH/$name.md" } else { "${s.dir}/$name.md" } }
+
+/// Reads the folder again. Files that are not Markdown text are left alone and not shown.
+/// Returns how many Markdown files could not be read.
+pub fn Shelf.load(mut s: Shelf) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${s.dir}/$TRASH")?
+    let notes: Vec<Note> = []
+    let bad: u64 = 0
+    for trashed in [false, true] {
+        let dir = if trashed { "${s.dir}/$TRASH" } else { s.dir.clone() }
+        for e in std.sys.Fs.list(dir)? {
+            if e.name.starts_with(".") || !e.name.ends_with(".md") { continue }
+            let name = e.name[0..(e.name.len() - 3)].clone()
+            let path = s.path(name, trashed)
+            let got = (try { (std.sys.Fs.read_text(path)?, std.sys.Fs.stat(path)?) }).ok()
+            if move got is .Some(pair) {
+                let (text, stat) = move pair
+                notes.push(describe(move name, move text, stat.modified.ns, trashed))
+            } else { bad += 1 }
+        }
+    }
+    s.notes = move notes
+    s.order()
+    bad
+}
+
+/// Pinned notes first, then newest first.
+pub fn Shelf.order(mut s: Shelf) {
+    for i in 0..s.notes.len() { s.notes[i].pinned = !s.notes[i].trashed && s.pins.contains(s.notes[i].name) }
+    s.notes.sort_by({ a, b =>
+        if a.pinned != b.pinned { return if a.pinned { .Less } else { .Greater } }
+        if a.modified_ns != b.modified_ns { return if a.modified_ns > b.modified_ns { .Less } else { .Greater } }
+        std.text.cmp(a.name, b.name)
+    })
+}
+
+pub fn Shelf.find(s: Shelf, name: str, trashed: bool) -> Option<u64> {
+    for i in 0..s.notes.len() { if s.notes[i].trashed == trashed && s.notes[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Turns a title into a safe file name.
+pub fn file_name(title: str) -> str {
+    let out: str = ""
+    for ch in title.chars() {
+        if out.len() >= 72 { break }
+        if ch < 32 || ch == '/' || ch == ':' || ch == '\\' || ch == '*' || ch == '?' || ch == '"' || ch == '<' || ch == '>' || ch == '|' { out.push(" ") } else { out.push_char(ch) }
+    }
+    let t = out.trim()
+    let from: u64 = 0
+    while from < t.len() && t.byte(from) == '.' { from += 1 }
+    let clean = t[from..t.len()].trim().clone()
+    if clean.is_empty() { "Untitled" } else { move clean }
+}
+
+/// A name no file in the folder or its trash has yet.
+pub fn Shelf.free_name(s: Shelf, want: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = want.clone()
+    let n: u64 = 2
+    while std.sys.Fs.exists(s.path(name, false))? || std.sys.Fs.exists(s.path(name, true))? { name = "$want $n"; n += 1 }
+    name
+}
+
+pub fn Shelf.create(mut s: Shelf, move text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let title = describe("", text.clone(), 0, false).title
+    let name = s.free_name(if text.trim().is_empty() { "Untitled" } else { file_name(title) })?
+    let _ = s.save(name, move text)?
+    name
+}
+
+/// Writes a note and says when. The write replaces the old file in one step, so a crash part way
+/// through leaves the old note whole. A file without write permission is not replaced.
+pub fn Shelf.save(mut s: Shelf, name: str, move text: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = s.path(name, false)
+    let mode = if std.sys.Fs.exists(path)? { std.sys.Fs.stat(path)?.mode } else { 0 }
+    if mode != 0 && mode & 128 == 0 { fail std.sys.IoError { kind: .Denied, path } }
+    let crlf = text.contains("\r\n")
+    if s.find(name, false) is .Some(i) { if s.notes[i].crlf { crlf = true } }
+    let plain = plain_ends(text)
+    std.sys.Fs.write(real_path(path), bytes_of(if crlf { plain.replace("\n", "\r\n") } else { plain.clone() }))?
+    let at = std.sys.Fs.stat(path)?.modified.ns
+    let note = describe(name.clone(), move plain, at, false)
+    note.crlf = crlf
+    match s.find(name, false) { .Some(i) => s.notes[i] = move note, .None => s.notes.push(move note) }
+    s.order()
+    at
+}
+
+/// Whether the app made this name up: "Untitled", or "Untitled" and a number.
+pub fn made_up(name: str) -> bool {
+    if !name.starts_with("Untitled") { return false }
+    let tail = name[8..name.len()].clone()
+    tail.is_empty() || tail.starts_with(" ") && (try std.num.parse_u64(tail[1..tail.len()])).ok() is .Some(_)
+}
+
+/// Gives an "Untitled" file the name its title suggests. Other files keep their names.
+pub fn Shelf.settle_name(mut s: Shelf, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(i) = s.find(name, false) else { return name.clone() }
+    if !made_up(name) || s.notes[i].title == "New note" { return name.clone() }
+    let want = file_name(s.notes[i].title)
+    if made_up(want) { return name.clone() }
+    let next = s.free_name(want)?
+    std.sys.Fs.rename(s.path(name, false), s.path(next, false))?
+    s.notes[i].name = next.clone()
+    for k in 0..s.pins.len() { if s.pins[k] == name { s.pins[k] = next.clone() } }
+    next
+}
+
+/// Moves a note into the trash, or back out, and returns the name it ends up with.
+pub fn Shelf.set_trashed(mut s: Shelf, name: str, trash: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(i) = s.find(name, !trash) else { return name.clone() }
+    let next = name.clone()
+    let n: u64 = 2
+    while std.sys.Fs.exists(s.path(next, trash))? { next = "$name $n"; n += 1 }
+    std.sys.Fs.rename(s.path(name, !trash), s.path(next, trash))?
+    s.notes[i].name = next.clone()
+    s.notes[i].trashed = trash
+    if trash { s.set_pinned(name, false) }
+    s.order()
+    next
+}
+
+/// Removes everything in the trash for good.
+pub fn Shelf.empty_trash(mut s: Shelf) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let gone: u64 = 0
+    // Each note leaves the list once its file is gone, so a file that will not go loses nothing else.
+    for k in 0..s.notes.len() {
+        let i = s.notes.len() + gone - 1 - k
+        if !s.notes[i].trashed { continue }
+        let path = s.path(s.notes[i].name, true)
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        let _ = (try s.notes.remove(i)).ok()
+        gone += 1
+    }
+    gone
+}
+
+pub fn Shelf.set_pinned(mut s: Shelf, name: str, on: bool) {
+    let left: Vec<str> = []
+    for p in s.pins { if p != name { left.push(p.clone()) } }
+    if on { left.push(name.clone()) }
+    s.pins = move left
+    s.order()
+}
+
+pub fn Shelf.count(s: Shelf, pick: Pick) -> u64 {
+    let n: u64 = 0
+    for note in s.notes { if shown(note, pick) { n += 1 } }
+    n
+}
+
+/// Tag `work` also covers `work/plan`.
+pub fn under(tag: str, name: str) -> bool { tag == name || (tag.len() > name.len() && tag.starts_with(name) && tag.byte(name.len()) == '/') }
+
+pub fn shown(note: Note, pick: Pick) -> bool {
+    match pick {
+        .Trash => note.trashed
+        .All => !note.trashed
+        .Untagged => !note.trashed && note.tags.is_empty()
+        .Todos => { if note.trashed { return false }; for t in note.tasks { if !t.done { return true } }; false }
+        .Tag { name } => { if note.trashed { return false }; for t in note.tags { if under(t, name) { return true } }; false }
+    }
+}
+
+/// Notes to list, best match first. Every word must appear somewhere; a word in the title counts
+/// for more than one in the body.
+pub fn Shelf.search(s: Shelf, pick: Pick, query: str) -> Vec<u64> {
+    let words: Vec<str> = []
+    for w in query.split(" ") { if !w.trim().is_empty() { words.push(w.trim().clone()) } }
+    let first: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for i in 0..s.notes.len() {
+        let note: view Note = s.notes[i]
+        if !shown(note, pick) { continue }
+        let every = true
+        let titled = false
+        for w in words {
+            if typeo.edit.has(note.title, w) { titled = true } else if !typeo.edit.has(note.text, w) { every = false; break }
+        }
+        if every { if titled { first.push(i) } else { rest.push(i) } }
+    }
+    for i in rest { first.push(i) }
+    first
+}
+
+/// Every tag in use with its note count, in order, with parents such as `work` for `work/plan`.
+pub fn Shelf.tags(s: Shelf) -> Vec<(str, u64)> {
+    let names: Vec<str> = []
+    for note in s.notes {
+        if note.trashed { continue }
+        for t in note.tags {
+            for i in 1..=t.len() {
+                if i == t.len() || t.byte(i) == '/' {
+                    let part = t[0..i].clone()
+                    if !names.contains(part) { names.push(move part) }
+                }
+            }
+        }
+    }
+    names.sort()
+    let out: Vec<(str, u64)> = []
+    for n in names { out.push((n.clone(), s.count(.Tag { name: n.clone() }))) }
+    out
+}
+
+/// Preferences, kept as `key=value` lines. Unknown keys are kept so a newer version loses nothing.
+pub struct Prefs { lines: Vec<(str, str)> }
+
+pub fn Prefs.parse(text: str) -> Prefs {
+    let lines: Vec<(str, str)> = []
+    for line in text.split("\n") {
+        if (try line.find("=")).ok() is .Some(at) { lines.push((line[0..at].clone(), line[(at + 1)..line.len()].clone())) }
+    }
+    Prefs { lines: move lines }
+}
+
+pub fn Prefs.get(p: Prefs, key: str) -> Option<str> {
+    for pair in p.lines { let (k, v) = pair; if k == key { return .Some(v.clone()) } }
+    .None
+}
+
+pub fn Prefs.set(mut p: Prefs, key: str, value: str) {
+    let next: Vec<(str, str)> = []
+    for pair in p.lines { let (k, v) = pair; if k != key { next.push((k.clone(), v.clone())) } }
+    next.push((key.clone(), value.replace("\n", " ")))
+    p.lines = move next
+}
+
+pub fn Prefs.text(p: Prefs) -> str {
+    let out: str = ""
+    for pair in p.lines { let (k, v) = pair; out.push("$k=$v\n") }
+    out
+}

@@ -1,0 +1,318 @@
+namespace typeo
+
+@derive(Copy, Eq)
+enum Win { Main }
+
+/// What changes on the page by itself, as time passes. The window is drawn again when this changes.
+@derive(Copy, Eq)
+struct Sight { made: u64, lit: bool, scroll: f32, page: u64, says: bool, toast_ns: u64, disk_ns: i64, dir_ns: i64, tens: i64, w: f32, h: f32, scale: f32 }
+
+fn sight(a: typeo.app.App, h: Host) -> Sight {
+    // Ages in the list, such as "5m", are looked at again every ten seconds.
+    Sight { made: h.studio.made, lit: a.focused && a.caret_lit(), scroll: a.scroll, page: a.page.rev, says: a.toast.is_empty(), toast_ns: a.toast_ns, disk_ns: a.disk_ns, dir_ns: a.dir_ns, tens: a.wall_ns / 10_000_000_000, w: a.win_w, h: a.win_h, scale: a.scale }
+}
+
+struct Host {
+    support: str
+    studio: typeo.studio.Studio
+    /// The user asked to quit but the last save failed. Asking again quits anyway.
+    warned: bool = false
+    /// Draws the blood. Empty when this Mac cannot, and then nothing splashes.
+    gpu: Vec<typeo.gpu.Gpu> = []
+    gpu_tried: bool = false
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    provide { ui.WindowHost, ui.desktop.Host.Live, ui.MacUnsafeHost, typeo.gpu.Metal, typeo.spell.Speller, objc.BlockSys, objc.DarwinBlockRuntime } {
+        try { run()?; 0 } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Type O cannot open ${path.replace(std.sys.Env.var("HOME") ?? "~", "~")}"); 1 }
+        }
+    }
+}
+
+fn shell(d: typeo.desk.Desk, mut sh: ui.app.Shell<Win, typeo.app.Msg>) {
+    let a: view typeo.app.App = d.app
+    sh.window_with(.Main, "Type O", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size { w: d.start_w, h: d.start_h }, min: .Some(ui.app.Size { w: 760.0, h: 460.0 }), toolbar: .Unified {} }
+        theme: if a.dark { .Dark } else { .Light }
+    })
+    sh.on_close(.Quit)
+    sh.on_quit(.Quit)
+    sh.every("beat", std.time.millis(500), .Beat)
+    if a.focused && a.name is .Some(_) { sh.at("blink", a.next_blink(), .Tick) }
+    if a.dragging && a.moved { sh.every("drag", std.time.millis(30), .Tick) }
+    // Ink dries in steps. Between two steps nothing moves, so nothing is drawn.
+    let run = a.next_run()
+    if run is .Some(at) { sh.at("ink", at, .Tick) }
+    if a.moving() { sh.frame() }
+}
+
+fn draw(_: Win, d: typeo.desk.Desk, mut v: ui.View<typeo.app.Msg>) { typeo.desk.draw(d, mut v) }
+
+fn update(mut d: typeo.desk.Desk, move msg: typeo.app.Msg, mut cmds: ui.Cmds<typeo.app.Msg>) {
+    d.app.update(move msg)
+    d.app.settle()
+    if d.app.want_focus is .Some(spot) {
+        let desk = ui.key("root").child("desk")
+        cmds.focus(match spot {
+            .Page => desk.child("main").child("sheet").child("page")
+            .Search => desk.child("list").child("search").child("find")
+            .Find => desk.child("main").child("finder").child("first").child("want")
+            .Cancel => ui.key("root").child("ask").child("place").child("box").child("choices").child("no")
+            .Quick => ui.key("root").child("panel").child("place").child("across").child("box").child("quick")
+        })
+        d.app.want_focus = .None
+    }
+}
+
+fn run() needs { typeo.spell.Speller, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, ui.WindowHost, ui.desktop.Host, ui.MacUnsafeHost, typeo.gpu.Metal, objc.BlockSys, objc.BlockRuntime } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    // TYPEO_DIR keeps notes and settings in one folder, away from the real ones. Tests use it.
+    let own = std.sys.Env.var("TYPEO_DIR")
+    let support = own.clone() ?? "$home/Library/Application Support/Type O"
+    std.sys.Fs.make_dir_all(support)?
+    let saved = "$support/settings"
+    let prefs = typeo.shelf.Prefs.parse(if std.sys.Fs.exists(saved)? { (try typeo.shelf.text_of(saved)).ok() ?? "" } else { "" })
+    let usual = if own is .Some(dir) { "$dir/notes" } else { "$home/Documents/Type O" }
+    let home_dir = usual.clone()
+    let folder = prefs.get("folder") ?? usual
+    let lost = !std.sys.Fs.exists(folder)? && folder != usual
+    let d = typeo.desk.Desk {
+        app: typeo.app.App.new(typeo.proof.load_type()?, if lost { move usual } else { move folder }, move prefs)
+        paper: ui.ImageId.none(), drop: ui.ImageId.none()
+    }
+    d.app.ink_dir = "$support/ink"
+    d.app.want_focus = .Some(.Page)
+    d.app.wall_ns = std.sys.Clock.wall().ns
+    if (try { typeo.work.begin(mut d.app)? }).err() is .Some(e) {
+        // A chosen folder that cannot be read or written must not keep the app from opening.
+        if d.app.shelf.dir == home_dir { fail std.sys.IoError { kind: e.kind, path: e.path.clone() } }
+        d.app.shelf.dir = home_dir.clone()
+        typeo.work.begin(mut d.app)?
+        lost = true
+    }
+    if lost { d.app.say("Your notes folder cannot be opened. These notes are from the usual folder.") }
+
+    let h = Host { support: move support, studio: typeo.studio.Studio.new(home.clone()) }
+    let script = typeo.drive.Script.load()?
+    if script.size is .Some(s) { let (w, h) = s; d.start_w = w.to_f32(); d.start_h = h.to_f32() }
+    let r = if script.quiet { ui.app.Runner.open_headless<Win, typeo.app.Msg>() } else { ui.app.Runner.open<Win, typeo.app.Msg>() }
+    defer r.close()
+    r.font(typeo.desk.TEXT, "Menlo-Regular", 0)
+    r.font(typeo.desk.STRONG, "Menlo-Bold", 0)
+    r.font(typeo.desk.SIGN, "DINCondensed-Bold", 0)
+
+    // The first turn draws a window with no ink yet, so the next one must come at once.
+    r.wake_now()
+    let last: Option<Sight> = .None
+    let moved = false
+    while r.next(mut d, shell, draw, update) {
+        let jobs = std.mem.take(mut d.app.jobs)
+        for job in move jobs {
+            let saving = job is .Save
+            if !(job is .Check) { d.app.touched = true }
+            let failed = (try { work(mut d, mut h, mut r, move job)? }).err()
+            if saving && failed is .None { h.warned = false }
+            // Whatever failed part way may have left the list behind the shelf.
+            if failed is .Some(_) { d.app.relist() }
+            if move failed is .Some(e) { d.app.say(trouble(e, saving)); if saving { d.app.unsaved = true }; if d.app.quitting && !h.warned { h.warned = true; d.app.quitting = false } }
+        }
+        if d.app.quitting {
+            let _ = (try { typeo.work.leave(mut d.app)?; keep_prefs(mut d.app, h)? }).ok()
+            r.request_quit()
+            continue
+        }
+        if r.window(.Main) is .Some(info) {
+            if info.w > 0.0 { d.app.win_w = info.w; d.app.win_h = info.h; d.app.scale = info.scale }
+        }
+        let _ = r.with_window(.Main) { mut w => script.step(mut d.app, w) }
+        d.app.relay()
+        if h.studio.album.measure(d.app.shelf.dir, mut d.app.page) { d.app.pictures_changed() }
+        // The first few frames are for showing the note. The Mac takes a moment to fetch its dictionaries.
+        let unread = h.studio.turn < 4 || typeo.spell.look(mut d.app, 3_000)
+        d.app.clock(r.now_ns(), std.sys.Clock.wall().ns)
+        let _ = r.with_window(.Main) { mut w =>
+            h.studio.prepare(mut d, mut w)
+            bleed(mut d, mut h, mut w)
+            if d.app.focused && d.app.name is .Some(_) { let _ = w.set_ime_cursor(caret_box(d.app)) }
+        }
+        d.app.settle()
+        r.set_idle_wait_ms(script.rest_ms())
+        // Drawing costs the same however little has changed, so an idle window is left alone.
+        let now = sight(d.app, h)
+        // The graphics card's pictures arrive one frame late, so the end of a movement needs one more.
+        let moving = d.app.moving()
+        if d.app.touched || moving || moved || last != .Some(now) { r.invalidate(.Main) }
+        d.app.touched = false
+        if h.studio.behind || unread { r.wake_now() }
+        moved = moving
+        last = .Some(now)
+    }
+}
+
+/// Says what file is in trouble and what to do, without the whole path.
+fn trouble(e: std.sys.IoError, saving: bool) -> str {
+    let from: u64 = 0
+    for i in 0..e.path.len() { if e.path.byte(i) == '/' && i + 1 < e.path.len() { from = i + 1 } }
+    let name = typeo.desk.clip_text(e.path[from..e.path.len()].clone(), 20)
+    if saving { "Not saved. Check that \"$name\" is not locked and the disk has room." } else { "Cannot open or change \"$name\". Check that it still exists and is not locked." }
+}
+
+/// Moves an area to whole pixels, so the paper in it stays sharp.
+fn whole(r: ui.Rect, k: f32) -> ui.Rect {
+    let x = std.f32.floor(r.x * k) / k
+    let y = std.f32.floor(r.y * k) / k
+    ui.Rect.new(x, y, std.f32.ceil(r.w * k) / k, std.f32.ceil(r.h * k) / k)
+}
+
+/// Draws the wet ink marks this frame needs.
+fn bleed(mut d: typeo.desk.Desk, mut h: Host, mut w: ui.Window) needs { ui.WindowHost, ui.MacUnsafeHost, typeo.gpu.Metal, objc.BlockSys, objc.BlockRuntime } {
+    if !h.gpu_tried {
+        h.gpu_tried = true
+        let grain: view typeo.ink.Grain = h.studio.press.grain
+        if typeo.gpu.Gpu.open(typeo.gore.source(), grain.fiber.view_of(), grain.mottle.view_of(), grain.relief.view_of(), mut w) is .Some(g) { h.gpu.push(move g); d.app.waking = true }
+    }
+    if h.gpu.is_empty() { return }
+    // The card compiles the shader beside us. Until it is done, nothing splashes and nothing waits.
+    let ready = h.gpu[0].ready()
+    if ready && d.app.waking {
+        d.app.gory = true
+    }
+    if h.gpu[0].broken() { d.app.gory = false; d.app.gore = [.None, .None]; d.gore = [.None, .None, .None] }
+    d.app.waking = !ready && !h.gpu[0].broken()
+    if !d.app.gory { return }
+    let now = d.app.bleeding()
+    let any = false
+    for i in 0..3u64 {
+        let .Some(e) = now[i] else { d.gore[i] = .None; continue }
+        any = true
+        let at = whole(typeo.gore.area(e, d.app.win_w, d.app.win_h), d.app.scale)
+        if at.w < 1.0 || at.h < 1.0 { d.gore[i] = .None; continue }
+        let params = typeo.gore.params(e, at, d.app.now_ns, d.app.dark)
+        let k = d.app.scale
+        let got = h.gpu[0].draw(mut w, i, params, (at.w * k).to_u64(), (at.h * k).to_u64(), (d.app.now_ns - e.born_ns).to_f32() / 1_000_000_000.0, k,
+            at.x - d.app.side_w(), at.y - d.app.page_top() + d.app.scroll)
+        d.gore[i] = match got { .Some(id) => .Some((id, at)), .None => .None }
+    }
+    if !any { h.gpu[0].rest(mut w) }
+}
+
+/// Where the system should put its input helpers, such as the accent and emoji pickers.
+fn caret_box(a: typeo.app.App) -> ui.ImeCursor {
+    let s = a.page.spot(a.buf.caret)
+    ui.ImeCursor.at(ui.Rect.new(a.side_w() + a.text_x() + s.x, a.page_top() + s.y + typeo.app.TOP_PAD - a.scroll, 2.0, s.h), 0, 0)
+}
+
+fn keep_prefs(mut a: typeo.app.App, h: Host) needs { std.sys.Fs } fails { std.sys.IoError } {
+    a.note_prefs()
+    // This runs at every change of note. `Ordered` never leaves half a file, and takes half the time of a full flush.
+    std.sys.Fs.write_durable("${h.support}/settings", typeo.shelf.bytes_of(a.prefs.text()), std.os.SyncMode.Ordered)?
+}
+
+fn work(mut d: typeo.desk.Desk, mut h: Host, mut r: ui.app.Runner<Win, typeo.app.Msg>, move job: typeo.app.Job)
+    needs { typeo.spell.Speller, std.sys.Clock, std.sys.Fs, ui.WindowHost, ui.desktop.Host } fails { std.sys.IoError } {
+    match move job {
+        .Save => typeo.work.save(mut d.app)?
+        .New => typeo.work.new(mut d.app)?
+        .MatchList => typeo.work.match_list(mut d.app)?
+        .Check => {
+            typeo.work.check(mut d.app)?
+            if h.studio.album.recheck(d.app.shelf.dir, mut d.app.page) { d.app.pictures_changed() }
+        }
+        .Reload => typeo.work.begin(mut d.app)?
+        .Empty => typeo.work.empty(mut d.app)?
+        .SavePrefs => keep_prefs(mut d.app, h)?
+        .Duplicate => typeo.work.duplicate(mut d.app)?
+        .Pin => {
+            let .Some(name) = d.app.name.clone() else { return }
+            let on = !d.app.shelf.pins.contains(name)
+            d.app.shelf.set_pinned(name, on)
+            d.app.relist()
+            keep_prefs(mut d.app, h)?
+        }
+        .Open { name, trashed, at } => { typeo.work.open(mut d.app, name, trashed, at)?; keep_prefs(mut d.app, h)? }
+        .Trash { on } => typeo.work.trash(mut d.app, on)?
+        .TickTask { name, at, text } => typeo.work.tick(mut d.app, name, at, text)?
+        .PutBack { name } => typeo.work.put_back(mut d.app, name)?
+        .Copy { text } => { let _ = r.with_window(.Main) { mut w => let _ = w.clipboard_write(text) } }
+        .Paste => {
+            // Copied picture files come first, then words, then a picture that is no file yet.
+            let files: Vec<str> = []
+            for f in (try ui.desktop.clipboard_read_files()).ok() ?? [] { if typeo.picture.is_picture(f) { files.push(f.clone()) } }
+            if !files.is_empty() { typeo.work.add_files(mut d.app, files)?; return }
+            let got: Option<str> = .None
+            let _ = r.with_window(.Main) { mut w => got = w.clipboard_read() }
+            if (got.clone() ?? "").is_empty() { if ((try ui.desktop.clipboard_read_png()).ok() ?? .None) is .Some(png) { typeo.work.add_png(mut d.app, png)?; return } }
+            if got is .Some(text) { d.app.pasted(text.replace("\r\n", "\n").replace("\r", "\n")) }
+        }
+        .CopyHtml => {
+            let page = typeo.work.html(d.app.buf.text)
+            let _ = r.with_window(.Main) { mut w => let _ = w.clipboard_write(page) }
+            d.app.say("Copied as HTML.")
+        }
+        .NextMiss => typeo.spell.next(mut d.app)
+        .Suggest { from, to } => typeo.spell.suggest(mut d.app, from, to, false)
+        .Learn { word } => { typeo.spell.learn(word); d.app.spell_rev += 1; d.app.say("Your Mac will remember \"${typeo.desk.clip_text(word, 24)}\".") }
+        .AddPictures => {
+            let kinds: Vec<str> = []
+            for k in typeo.picture.KINDS { kinds.push(k.clone()) }
+            let got = (try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Add pictures"), allows_multiple: true, allowed_extensions: move kinds })).ok()
+            if got is .Some(picked) { if picked is .Some(paths) { typeo.work.add_files(mut d.app, paths)? } }
+        }
+        .Url { url } => {
+            // A file on this Mac is shown in Finder.
+            if typeo.picture.path_of(d.app.shelf.dir, h.studio.album.home, url) is .Some(path) { if (try ui.desktop.reveal_file(path)).ok() is .None { d.app.say("That file is not there.") }; return }
+            if (try ui.desktop.open_url(url)).ok() is .None { d.app.say("Link not opened. Check its address.") }
+        }
+        .Reveal => {
+            let .Some(name) = d.app.name.clone() else { return }
+            typeo.work.save(mut d.app)?
+            if (try ui.desktop.reveal_file(d.app.shelf.path(name, d.app.trashed))).ok() is .None { d.app.say("Finder did not open. Try again.") }
+        }
+        .ExportHtml => {
+            let .Some(name) = d.app.name.clone() else { return }
+            if pick_file(name, "html") is .Some(path) {
+                std.sys.Fs.write(path, typeo.shelf.bytes_of(typeo.picture.embed(typeo.work.web_page(name, d.app.buf.text, d.app.dark), d.app.shelf.dir, h.studio.album.home)))?
+                d.app.say("Exported \"${typeo.desk.clip_text(name, 40)}\".")
+            }
+        }
+        .ExportImage => {
+            let .Some(name) = d.app.name.clone() else { return }
+            if pick_file(name, "png") is .Some(path) {
+                let .Some(png) = picture(d.app, mut h.studio)? else { d.app.say("This note is too long for one picture."); return }
+                std.sys.Fs.write(path, png)?
+                d.app.say("Exported \"${typeo.desk.clip_text(name, 40)}\".")
+            }
+        }
+        .Import => {
+            let got = (try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Import notes"), allows_multiple: true, allowed_extensions: ["md", "markdown", "txt"] })).ok()
+            if got is .Some(picked) { if picked is .Some(paths) { typeo.work.import(mut d.app, paths)? } }
+        }
+        .ChooseFolder => {
+            let got = (try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Notes folder"), prompt: .Some("Use this folder"), can_choose_files: false, can_choose_directories: true })).ok()
+            if got is .Some(picked) { if picked is .Some(paths) { if !paths.is_empty() { typeo.work.move_to(mut d.app, paths[0].clone())?; h.studio.album.forget(mut d.app.page); d.app.pictures_changed(); keep_prefs(mut d.app, h)? } } }
+        }
+    }
+}
+
+fn pick_file(name: str, kind: str) -> Option<str> needs { ui.desktop.Host } {
+    (try ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Export"), default_name: .Some("$name.$kind"), allowed_extensions: [kind.clone()] })).ok() ?? .None
+}
+
+/// The whole note as a picture, as it looks when no line is being edited.
+fn picture(a: typeo.app.App, mut s: typeo.studio.Studio) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let shape = typeo.lay.Shape { width: 640.0, size: a.size, tidy: true }
+    let page = typeo.lay.Page.new(shape)
+    for k in a.page.known { page.learn(k.url, k.w, k.h) }
+    page.update(a.type, shape, a.buf.text, std.u64.MAX)
+    // A picture has a largest size. A long note is drawn at half the detail to stay under it.
+    let area = (shape.width + 128.0) * (page.height + 128.0)
+    let most = (image.MAX_RASTER_PIXELS - 1_000_000).to_f32()
+    if area > most { return .None }
+    let look = typeo.page.Look { scale: if area * 4.0 > most { 1.0 } else { 2.0 }, ..typeo.studio.Studio.look_of(a) }
+    let art = typeo.proof.paint(mut s.press, a.type, page, a.buf, look, 64.0)
+    typeo.picture.lay(mut art, mut s.press, page, a.shelf.dir, s.album.home, look, 64.0)
+    let _ = (try typeo.emoji.lay(mut art, page, look.scale, 64.0)).ok()
+    let done = (try image.png_encode(art)).ok()
+    match move done { .Some(png) => .Some(move png), .None => { fail std.sys.IoError { kind: .Invalid, path: "the picture" } } }
+}

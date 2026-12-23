@@ -1,0 +1,35 @@
+namespace typeo.stain
+
+priv fn heavy(from: u64, to: u64, level: u64) -> typeo.edit.Heavy { typeo.edit.Heavy { from, to, level } }
+
+test "heavy words come back where they were, across lines and letters of more than one byte" {
+    let text = "# Té\n\nfast words here\nplain"
+    let ink: Vec<typeo.edit.Heavy> = [heavy(2, 5, 3), heavy(7, 11, 6), heavy(12, 17, 2)]
+    assert unpack(text, pack(text, ink)) == ink
+    // A stretch over the end of a line comes back as one on each line.
+    assert unpack("ab\ncd", pack("ab\ncd", [heavy(1, 4, 5)])) == [heavy(1, 2, 5), heavy(3, 4, 5)]
+}
+
+test "a line another app changed loses its ink, and the others keep theirs where they are now" {
+    let packed = pack("one\ntwo\nthree", [heavy(0, 3, 4), heavy(4, 7, 5), heavy(8, 13, 6)])
+    assert unpack("new\none\ntwo!\nthree", packed) == [heavy(4, 7, 4), heavy(13, 18, 6)]
+}
+
+test "of two lines that read the same, the right one is heavy" {
+    assert unpack("ha\nha", pack("ha\nha", [heavy(3, 5, 6)])) == [heavy(3, 5, 6)]
+}
+
+test "ticking a to-do keeps its ink" {
+    let packed = pack("- [ ] call the lab", [heavy(6, 10, 6)])
+    assert unpack("- [x] call the lab", packed) == [heavy(6, 10, 6)]
+}
+
+test "a damaged file is read as far as it makes sense" {
+    let good = pack("é fast", [heavy(3, 7, 6)])
+    assert unpack("é fast", "nonsense\n$good").is_empty()
+    assert unpack("é fast", good.replace("3-7-6", "1-7-6")).is_empty()
+    assert unpack("é fast", good.replace("3-7-6", "3-99-6")).is_empty()
+    assert unpack("é fast", good.replace("3-7-6", "3-7-9")).is_empty()
+    assert unpack("é fast", good.replace("3-7-6", "3-7-6 4-5-2 x")) == [heavy(3, 7, 6)]
+    assert unpack("é fast", "").is_empty()
+}

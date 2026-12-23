@@ -1,0 +1,396 @@
+/// Reads Markdown one line at a time and says how each part should look. It never changes the text,
+/// so what is on disk is exactly what was typed.
+namespace typeo.mark
+
+pub const BOLD: u32 = 1
+pub const ITALIC: u32 = 2
+pub const CODE: u32 = 4
+pub const STRIKE: u32 = 8
+pub const LINK: u32 = 16
+pub const TAG: u32 = 32
+/// Markdown punctuation, such as the `**` around bold text.
+pub const SYNTAX: u32 = 64
+/// Highlighter pen. The color index sits in the bits above `PEN_SHIFT`.
+pub const PEN: u32 = 128
+pub const PEN_SHIFT: u32 = 8
+pub const PENS: u64 = 7
+/// The words of a picture. It is a link too.
+pub const PICTURE: u32 = 65536
+pub const PENS_SHOWN: u64 = 3
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Body
+    Heading { level: u64 }
+    Bullet
+    Number
+    Task { done: bool }
+    Quote
+    Fence
+    Code
+    Rule
+    Table
+}
+
+/// Bytes `from..to` of a line share `flags`.
+@derive(Copy, Eq, Show)
+pub struct Span { from: u64, to: u64, flags: u32 }
+
+/// One line, understood. `indent` counts leading spaces. `body` is where the text starts after any
+/// list marker, hashes or quote mark.
+pub struct Line {
+    kind: Kind
+    indent: u64
+    body: u64
+    spans: Vec<Span>
+    pairs: Vec<Pair> = []
+}
+
+/// Two marks and what they hold: `open..inner` is the first mark and `close..end` the second.
+/// `flags` says what the pair does. A link is a pair too.
+@derive(Copy, Eq, Show)
+pub struct Pair { open: u64, inner: u64, close: u64, end: u64, flags: u32 }
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_word(b: u8) -> bool { is_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b >= 128 }
+
+/// Whether `want` sits at byte `at`. Compares bytes, so `at` may fall inside a character.
+pub fn at_is(s: str, at: u64, want: str) -> bool {
+    if at + want.len() > s.len() { return false }
+    for i in 0..want.len() { if s.byte(at + i) != want.byte(i) { return false } }
+    true
+}
+
+pub fn is_fence(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == ' ' { i += 1 }
+    if at_is(s, i, "~~~") { return true }
+    if !at_is(s, i, "```") { return false }
+    while i < s.len() && s.byte(i) == '`' { i += 1 }
+    // Another backtick on the line makes it a piece of code in a line, not a fence.
+    while i < s.len() { if s.byte(i) == '`' { return false }; i += 1 }
+    true
+}
+
+priv fn is_rule(s: str) -> bool {
+    let t = s.trim()
+    if t.len() < 3 { return false }
+    let c = t.byte(0)
+    if c != '-' && c != '*' && c != '_' { return false }
+    for i in 0..t.len() { if t.byte(i) != c { return false } }
+    true
+}
+
+/// The marker colors, written the way some other Markdown apps write them: an emoji just inside the opening `==`.
+/// The toolbar offers the first three. The others are read so notes from those apps look right.
+pub fn pen_emoji(pen: u64) -> str {
+    match pen { 1 => "🟡", 2 => "⚪", 3 => "🔴", 4 => "🟢", 5 => "🔵", 6 => "🟣", _ => "" }
+}
+
+priv fn pen_at(s: str, at: u64) -> u64 {
+    for p in 1..PENS { if at_is(s, at, pen_emoji(p)) { return p } }
+    0
+}
+
+/// Finds `mark` after `from`, on this line, with something between the two.
+priv fn closing(s: str, from: u64, to: u64, mark: str) -> Option<u64> {
+    let i = from
+    while i + mark.len() <= to {
+        if s.byte(i) == '\\' { i += 2; continue }
+        if at_is(s, i, mark) && i > from && !is_space(s.byte(i - 1)) {
+            // `**` must not be taken for the end of `*`.
+            if mark.len() == 1 && i + 1 < to && s.byte(i + 1) == mark.byte(0) { i += 2; continue }
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn push(mut out: Vec<Span>, from: u64, to: u64, flags: u32) {
+    if from >= to { return }
+    let n = out.len()
+    if n > 0 && out[n - 1].to == from && out[n - 1].flags == flags { out[n - 1].to = to; return }
+    out.push(Span { from, to, flags })
+}
+
+priv fn inline(s: str, from: u64, to: u64, base: u32, mut out: Vec<Span>, mut pairs: Vec<Pair>) {
+    let i = from
+    let plain = from
+    while i < to {
+        let c = s.byte(i)
+        if c == '\\' && i + 1 < to && !is_word(s.byte(i + 1)) {
+            push(mut out, plain, i, base)
+            push(mut out, i, i + 1, base | SYNTAX)
+            plain = i + 1
+            i += 2
+            continue
+        }
+        if c == '`' {
+            if closing_code(s, i + 1, to) is .Some(e) {
+                push(mut out, plain, i, base)
+                pairs.push(Pair { open: i, inner: i + 1, close: e, end: e + 1, flags: CODE })
+                push(mut out, i, i + 1, base | CODE | SYNTAX)
+                push(mut out, i + 1, e, base | CODE)
+                push(mut out, e, e + 1, base | CODE | SYNTAX)
+                i = e + 1
+                plain = i
+                continue
+            }
+        }
+        // Text after three stars may close as three, or in two steps. Then the first to close is the
+        // inner one: `***a** b*` is bold in italic, and `***a* b**` is italic in bold.
+        let look: u64 = 0
+        let three = at_is(s, i, "***")
+        let outer: u64 = 0
+        if three && closing(s, i + 3, to, "***") is .None {
+            three = false
+            if closing(s, i + 3, to, "**") is .Some(b) { if closing(s, i + 3, to, "*") is .Some(o) { if b < o { outer = 1; look = 2 } else { look = 1 } } }
+        }
+        let (mark, add): (str, u32) =
+            if three { ("***", BOLD | ITALIC) }
+            else if outer == 1 { ("*", ITALIC) }
+            else if at_is(s, i, "**") { ("**", BOLD) }
+            else if at_is(s, i, "__") { ("__", BOLD) }
+            else if at_is(s, i, "~~") { ("~~", STRIKE) }
+            else if at_is(s, i, "==") { ("==", PEN) }
+            else if c == '*' { ("*", ITALIC) }
+            else if c == '_' && (i == 0 || !is_word(s.byte(i - 1))) { ("_", ITALIC) }
+            else { ("", 0) }
+        if add != 0 && i + mark.len() < to && !is_space(s.byte(i + mark.len())) {
+            if closing(s, i + mark.len() + look, to, mark) is .Some(found) {
+                // In `**a *b***` the last two stars close the bold, and the one before them the italic.
+                let e = if mark == "**" && found + 2 < to && s.byte(found + 2) == '*' { found + 1 } else { found }
+                push(mut out, plain, i, base)
+                let inner = i + mark.len()
+                let style = base | add
+                if add == PEN {
+                    let pen = pen_at(s, inner)
+                    style = style | (pen.to_u32() << PEN_SHIFT)
+                    push(mut out, i, inner + pen_emoji(pen).len(), style | SYNTAX)
+                    inner += pen_emoji(pen).len()
+                } else { push(mut out, i, inner, style | SYNTAX) }
+                pairs.push(Pair { open: i, inner, close: e, end: e + mark.len(), flags: style & ((255 << PEN_SHIFT) | add) })
+                inline(s, inner, e, style, mut out, mut pairs)
+                push(mut out, e, e + mark.len(), style | SYNTAX)
+                i = e + mark.len()
+                plain = i
+                continue
+            }
+        }
+        if c == '[' || (c == '!' && at_is(s, i, "![")) {
+            let open = if c == '!' { i + 2 } else { i + 1 }
+            if link_end(s, open, to) is .Some(ends) {
+                let (mid, last) = ends
+                push(mut out, plain, i, base)
+                let base = if c == '!' { base | PICTURE } else { base }
+                push(mut out, i, open, base | LINK | SYNTAX)
+                pairs.push(Pair { open: i, inner: open, close: mid, end: last, flags: LINK })
+                inline(s, open, mid, base | LINK, mut out, mut pairs)
+                push(mut out, mid, last, base | LINK | SYNTAX)
+                i = last
+                plain = i
+                continue
+            }
+        }
+        if c == 'h' && (at_is(s, i, "https://") || at_is(s, i, "http://")) && (i == 0 || !is_word(s.byte(i - 1))) {
+            let e = i
+            while e < to && !is_space(s.byte(e)) && s.byte(e) != ')' && s.byte(e) != '>' { e += 1 }
+            // A period or comma after an address ends the sentence, not the address.
+            while e > i && is_stop(s.byte(e - 1)) { e -= 1 }
+            push(mut out, plain, i, base)
+            push(mut out, i, e, base | LINK)
+            i = e
+            plain = i
+            continue
+        }
+        if c == '#' && base & LINK == 0 && (i == 0 || is_space(s.byte(i - 1))) {
+            let e = tag_end(s, i, to)
+            if e > i + 1 {
+                push(mut out, plain, i, base)
+                push(mut out, i, e, base | TAG)
+                i = e
+                plain = i
+                continue
+            }
+        }
+        i += 1
+    }
+    push(mut out, plain, to, base)
+}
+
+priv fn is_stop(b: u8) -> bool { b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == '"' || b == '\'' || b == '*' }
+
+priv fn closing_code(s: str, from: u64, to: u64) -> Option<u64> {
+    for i in from..to { if s.byte(i) == '`' { return if i > from { .Some(i) } else { .None } } }
+    .None
+}
+
+/// For `text](url)`, where the text ends and where the whole link ends. The address may hold
+/// brackets of its own, if they come in pairs.
+priv fn link_end(s: str, from: u64, to: u64) -> Option<(u64, u64)> {
+    let i = from
+    while i < to && s.byte(i) != ']' { i += 1 }
+    if i + 1 >= to || s.byte(i + 1) != '(' { return .None }
+    let deep: u64 = 0
+    for j in (i + 2)..to {
+        if s.byte(j) == '(' { deep += 1 }
+        if s.byte(j) == ')' { if deep == 0 { return .Some((i, j + 1)) }; deep -= 1 }
+    }
+    .None
+}
+
+/// A tag is `#word`, and may hold `/` and `-`. A lone number such as `#12` is not a tag.
+priv fn tag_end(s: str, at: u64, to: u64) -> u64 {
+    let e = at + 1
+    let letters = false
+    while e < to && (is_word(s.byte(e)) || s.byte(e) == '/' || s.byte(e) == '-' || s.byte(e) == '_') {
+        if !is_digit(s.byte(e)) { letters = true }
+        e += 1
+    }
+    while e > at + 1 && (s.byte(e - 1) == '/' || s.byte(e - 1) == '-') { e -= 1 }
+    if letters { e } else { at }
+}
+
+/// Reads one line. `in_code` says that an earlier line opened a code fence.
+pub fn read(s: str, in_code: bool) -> Line {
+    let n = s.len()
+    let spans: Vec<Span> = []
+    let pairs: Vec<Pair> = []
+    if is_fence(s) {
+        push(mut spans, 0, n, CODE | SYNTAX)
+        return Line { kind: .Fence, indent: 0, body: n, spans: move spans, pairs: move pairs }
+    }
+    if in_code {
+        push(mut spans, 0, n, CODE)
+        return Line { kind: .Code, indent: 0, body: 0, spans: move spans, pairs: move pairs }
+    }
+    if is_rule(s) {
+        push(mut spans, 0, n, SYNTAX)
+        return Line { kind: .Rule, indent: 0, body: n, spans: move spans, pairs: move pairs }
+    }
+    let indent: u64 = 0
+    while indent < n && is_space(s.byte(indent)) { indent += 1 }
+    if indent < n {
+        let c = s.byte(indent)
+        if c == '#' && indent == 0 {
+            let level: u64 = 0
+            while level < n && s.byte(level) == '#' { level += 1 }
+            if level <= 6 && level < n && s.byte(level) == ' ' {
+                push(mut spans, 0, level + 1, SYNTAX)
+                inline(s, level + 1, n, BOLD, mut spans, mut pairs)
+                return Line { kind: .Heading { level }, indent, body: level + 1, spans: move spans, pairs: move pairs }
+            }
+        }
+        if c == '>' {
+            let body = if indent + 1 < n && s.byte(indent + 1) == ' ' { indent + 2 } else { indent + 1 }
+            push(mut spans, 0, body, SYNTAX)
+            inline(s, body, n, ITALIC, mut spans, mut pairs)
+            return Line { kind: .Quote, indent, body, spans: move spans, pairs: move pairs }
+        }
+        if (c == '-' || c == '*' || c == '+') && indent + 1 < n && s.byte(indent + 1) == ' ' {
+            let box = indent + 2
+            if box + 3 <= n && s.byte(box) == '[' && s.byte(box + 2) == ']' && (box + 3 == n || s.byte(box + 3) == ' ') {
+                let m = s.byte(box + 1)
+                if m == ' ' || m == 'x' || m == 'X' {
+                    let done = m != ' '
+                    let body = if box + 4 <= n { box + 4 } else { n }
+                    push(mut spans, 0, body, SYNTAX)
+                    inline(s, body, n, if done { STRIKE } else { 0 }, mut spans, mut pairs)
+                    return Line { kind: .Task { done }, indent, body, spans: move spans, pairs: move pairs }
+                }
+            }
+            push(mut spans, 0, box, SYNTAX)
+            inline(s, box, n, 0, mut spans, mut pairs)
+            return Line { kind: .Bullet, indent, body: box, spans: move spans, pairs: move pairs }
+        }
+        if is_digit(c) {
+            let e = indent
+            while e < n && is_digit(s.byte(e)) { e += 1 }
+            if e - indent <= 9 && e + 1 < n && (s.byte(e) == '.' || s.byte(e) == ')') && s.byte(e + 1) == ' ' {
+                push(mut spans, 0, e + 2, 0)
+                inline(s, e + 2, n, 0, mut spans, mut pairs)
+                return Line { kind: .Number, indent, body: e + 2, spans: move spans, pairs: move pairs }
+            }
+        }
+    }
+    if indent < n && s.byte(indent) == '|' && s.trim().ends_with("|") && s.trim().len() > 1 {
+        inline(s, 0, n, 0, mut spans, mut pairs)
+        return Line { kind: .Table, indent, body: 0, spans: move spans, pairs: move pairs }
+    }
+    inline(s, 0, n, 0, mut spans, mut pairs)
+    Line { kind: .Body, indent, body: 0, spans: move spans, pairs: move pairs }
+}
+
+/// The addresses of the pictures on a line that has been read.
+pub fn pictures(s: str, l: Line) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in l.pairs {
+        if p.flags != LINK || s.byte(p.open) != '!' { continue }
+        let url = s[(p.close + 2)..(p.end - 1)].trim().clone()
+        if url.starts_with("<") { if (try url.find(">")).ok() is .Some(e) { url = url[1..e].clone() } } else {
+            // What follows a space is a title.
+            if (try url.find(" \"")).ok() is .Some(e) { url = url[0..e].trim().clone() }
+        }
+        if !url.is_empty() { out.push(move url) }
+    }
+    out
+}
+
+/// The line with everything that is not writing turned into spaces, so that every word stays at its
+/// place. Addresses always go. With `strict`, so do code, tags and Markdown's own marks.
+pub fn hush(s: str, l: Line, strict: bool) -> str {
+    let out = typeo.shelf.bytes_of(s)
+    for p in l.pairs { if p.flags == LINK { for i in p.close..p.end { out[i] = ' ' } } }
+    if strict {
+        for q in l.spans {
+            // An address that stands alone has no brackets, so only its first letters give it away.
+            let bare = q.flags & LINK != 0 && (at_is(s, q.from, "https://") || at_is(s, q.from, "http://"))
+            if q.flags & (CODE | TAG | SYNTAX) != 0 || bare { for i in q.from..q.to { out[i] = ' ' } }
+        }
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn has_byte(s: str, want: u8) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() { if b[i] == want { return true } }
+    false
+}
+
+/// Every distinct tag in a note, without its `#`, in the order found.
+pub fn tags(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let in_code = false
+    for line in text.split("\n") {
+        if is_fence(line) { in_code = !in_code; continue }
+        // Most lines hold no tag, and a look for `#` is far quicker than reading the line.
+        if in_code || !has_byte(line, '#') { continue }
+        let l = read(line, false)
+        for sp in l.spans {
+            if sp.flags & TAG != 0 {
+                let t = line[(sp.from + 1)..sp.to].clone()
+                if !found.contains(t) { found.push(move t) }
+            }
+        }
+    }
+    found
+}
+
+/// The address inside a link that covers byte `at` of `line`, if there is one.
+pub fn link_at(line: str, at: u64) -> Option<str> {
+    let l = read(line, false)
+    for i in 0..l.spans.len() {
+        let sp = l.spans[i]
+        if sp.flags & LINK == 0 || at < sp.from || at > sp.to { continue }
+        if sp.flags & SYNTAX == 0 && at_is(line, sp.from, "http") { return .Some(line[sp.from..sp.to].clone()) }
+        for j in i..l.spans.len() {
+            let e = l.spans[j]
+            if e.flags & (LINK | SYNTAX) == LINK | SYNTAX && at_is(line, e.from, "](") {
+                return .Some(line[(e.from + 2)..(e.to - 1)].clone())
+            }
+        }
+    }
+    .None
+}

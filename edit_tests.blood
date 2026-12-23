@@ -1,0 +1,387 @@
+namespace typeo.edit
+
+priv fn at_end(text: str) -> Buffer {
+    let b = Buffer.open(text.clone())
+    b.place(text.len(), false)
+    b
+}
+
+test "typing undoes in one step and a pause splits it" {
+    let b = Buffer.open("")
+    b.now_ns = 1
+    b.type_text("a")
+    b.type_text("b")
+    b.now_ns = 5_000_000_000
+    b.type_text("c")
+    b.undo_last()
+    assert b.text == "ab"
+    b.undo_last()
+    assert b.text == ""
+    b.redo_last()
+    b.redo_last()
+    assert b.text == "abc"
+}
+
+priv fn act(mut b: Buffer, op: u64) {
+    match op {
+        0 => b.type_text("é")
+        1 => b.delete_back(.Char)
+        2 => b.delete_ahead(.Word)
+        3 => b.newline(false)
+        4 => b.toggle_wrap("**", "")
+        5 => b.set_block(.Task)
+        6 => b.indent(true)
+        7 => b.indent(false)
+        8 => b.move_lines(true)
+        9 => { let _ = b.toggle_task(b.caret) }
+        10 => b.toggle_wrap("==", "🔵")
+        11 => b.move_lines(false)
+        12 => b.delete_back(.Line)
+        13 => b.toggle_wrap("*", "")
+        14 => b.toggle_wrap("`", "")
+        15 => b.insert_link()
+        16 => b.set_block(.Number)
+        17 => b.paste("https://a.b")
+        18 => { let _ = b.replace_all("o", "ö") }
+        _ => b.set_block(.Heading { level: 2 })
+    }
+}
+
+/// A small seeded generator, so a failure names the round that caused it.
+priv struct Dice { state: u64 }
+priv fn Dice.pick(mut d: Dice, n: u64) -> u64 {
+    d.state = (d.state * 48271) % 2147483647
+    d.state % n
+}
+
+priv fn survives(round: u64, blame: bool) -> bool {
+    let d = Dice { state: round * 7919 + 1 }
+    let b = Buffer.open("one **two**\n- [ ] thrée\n> four 🟢 five")
+    let first = b.text.clone()
+    let steps = d.pick(25)
+    for _ in 0..steps {
+        let at = d.pick(b.text.len() + 1)
+        let to = d.pick(b.text.len() + 1)
+        b.place(at, false)
+        b.place(to, d.pick(2) == 1)
+        let op = d.pick(20)
+        act(mut b, op)
+        if blame { dbg(op); dbg(b.text.clone()); dbg(b.anchor); dbg(b.caret) }
+        if b.caret > b.text.len() || b.anchor > b.text.len() { return false }
+        if !b.text.is_char_boundary(b.caret) || !b.text.is_char_boundary(b.anchor) { return false }
+        for f in b.fresh { if f.to > b.text.len() { return false } }
+    }
+    let last = b.text.clone()
+    while b.can_undo() { b.undo_last() }
+    if b.text != first { return false }
+    while b.can_redo() { b.redo_last() }
+    b.text == last
+}
+
+test "any run of edits undoes back to the start and redoes to the end" {
+    let broke: u64 = 0
+    for round in 1..=3000u64 { if broke == 0 && !survives(round, false) { broke = round } }
+    if broke > 0 { let _ = survives(broke, true) }
+    assert broke == 0
+}
+
+test "backspace takes a whole emoji or accent" {
+    let b = at_end("a👨‍👩‍👧")
+    b.delete_back(.Char)
+    assert b.text == "a"
+}
+
+test "return carries lists on, counts up, and ends on an empty item" {
+    let b = at_end("- a")
+    b.newline(false)
+    assert b.text == "- a\n- "
+    b.newline(false)
+    assert b.text == "- a\n"
+    let n = at_end("  9. a")
+    n.newline(false)
+    assert n.text == "  9. a\n  10. "
+    let t = at_end("- [x] a")
+    t.newline(false)
+    assert t.text == "- [x] a\n- [ ] "
+}
+
+test "bold toggles on and off and keeps the words selected" {
+    let b = Buffer.open("say hello now")
+    b.place(6, false)
+    b.toggle_wrap("**", "")
+    assert b.text == "say **hello** now"
+    assert b.selected() == "hello"
+    b.toggle_wrap("*", "")
+    assert b.text == "say ***hello*** now"
+    b.toggle_wrap("*", "")
+    b.toggle_wrap("**", "")
+    assert b.text == "say hello now"
+}
+
+test "highlighter changes color in place, then lifts off" {
+    let b = Buffer.open("mark me")
+    b.select(0, 4)
+    b.toggle_wrap("==", "")
+    b.toggle_wrap("==", "🔵")
+    assert b.text == "==🔵mark== me"
+    b.toggle_wrap("==", "🔵")
+    assert b.text == "mark me"
+}
+
+test "blocks switch type and switch back" {
+    let b = Buffer.open("a\nb")
+    b.select(0, 3)
+    b.set_block(.Number)
+    assert b.text == "1. a\n2. b"
+    b.set_block(.Task)
+    assert b.text == "- [ ] a\n- [ ] b"
+    b.set_block(.Task)
+    assert b.text == "a\nb"
+    b.set_block(.Heading { level: 3 })
+    assert b.text == "### a\n### b"
+    b.set_block(.Heading { level: 1 })
+    assert b.text == "# a\n# b"
+}
+
+test "ticking a box leaves the caret alone" {
+    let b = Buffer.open("x\n- [ ] buy ink")
+    b.place(1, false)
+    assert b.toggle_task(5)
+    assert b.text == "x\n- [x] buy ink"
+    assert b.caret == 1
+    assert !b.toggle_task(0)
+}
+
+test "pasting an address over words links them" {
+    let b = Buffer.open("see this")
+    b.select(4, 8)
+    b.paste("https://a.b")
+    assert b.text == "see [this](https://a.b)"
+}
+
+test "replace all is one undo step" {
+    let b = Buffer.open("Cat cat CAT")
+    assert b.replace_all("cat", "doggo") == 3
+    assert b.text == "doggo doggo doggo"
+    b.undo_last()
+    assert b.text == "Cat cat CAT"
+}
+
+test "a tool used at the very start of a line leaves the line's own mark whole" {
+    for (text, want) in [("# Title", "# []("), ("- [ ] task", "- [ ] [](") , ("> said", "> [](")] {
+        let b = Buffer.open(text.clone())
+        b.insert_link()
+        assert b.text.starts_with(want)
+    }
+    let b = Buffer.open("# Title")
+    b.toggle_wrap("**", "")
+    assert b.text == "# **Title**"
+    let all = Buffer.open("# Title")
+    all.select(0, 7)
+    all.toggle_wrap("==", "")
+    assert all.text == "# ==Title=="
+}
+
+priv fn typed(text: str, gap_ms: u64) -> Buffer {
+    let b = Buffer.open("")
+    b.now_ns = 10_000_000_000
+    for ch in text.chars() {
+        let one: str = ""
+        one.push_char(ch)
+        b.type_text(one)
+        b.now_ns += gap_ms * 1_000_000
+    }
+    b
+}
+
+test "fast typing takes more ink than calm typing, and a pause calms it down" {
+    let calm = typed("the quick brown fox jumps", 260)
+    let fast = typed("the quick brown fox jumps", 90)
+    assert calm.heavy.is_empty()
+    assert fast.load_at(2) < fast.load_at(22) && fast.load_at(22) > 0.7
+    fast.now_ns += 2_000_000_000
+    fast.type_text("x")
+    assert fast.load_at(25) == 0.0
+    // Nobody can type a capital softly.
+    let loud = typed("a B", 260)
+    assert loud.load_at(0) == 0.0 && loud.load_at(2) > 0.0
+}
+
+test "heavy words keep their ink when text around and inside them changes" {
+    let b = Buffer.open("aa bbbb cc")
+    b.press_hard(3, 7, 4)
+    b.replace(0, 0, "xx")
+    assert b.load_at(4) == 0.0 && b.load_at(5) > 0.0 && b.load_at(8) > 0.0 && b.load_at(9) == 0.0
+    b.replace(7, 7, "-")
+    assert b.load_at(6) > 0.0 && b.load_at(7) == 0.0 && b.load_at(8) > 0.0 && b.load_at(9) > 0.0 && b.load_at(10) == 0.0
+    b.replace(4, 11, "")
+    assert b.heavy.is_empty()
+}
+
+/// Presses a style with `from..to` selected, and gives the text and the words then selected.
+priv fn styled(text: str, from: u64, to: u64, mark: str, pen: str) -> (str, str) {
+    let b = Buffer.open(text.clone())
+    b.select(from, to)
+    b.toggle_wrap(mark, pen)
+    (b.text.clone(), b.selected())
+}
+
+test "a style comes off the whole run the caret is in" {
+    assert styled("a **say hello now** b", 9, 9, "**", "") == ("a say hello now b", "")
+    assert styled("a **say hello now** b", 8, 13, "**", "") == ("a say hello now b", "hello")
+    assert styled("a *say hello* b", 5, 5, "*", "") == ("a say hello b", "")
+    assert styled("use `a b` here", 6, 6, "`", "") == ("use a b here", "")
+    assert styled("~~a b~~", 4, 4, "~~", "") == ("a b", "")
+    assert styled("***a b***", 5, 5, "**", "") == ("*a b*", "")
+    assert styled("***a b***", 5, 5, "*", "") == ("**a b**", "")
+    assert styled("==🟡a b==", 7, 7, "==", "🟡") == ("a b", "")
+    assert styled("==🟡a b==", 7, 7, "==", "⚪") == ("==⚪a b==", "")
+    assert styled("__a b__ c", 3, 3, "**", "") == ("a b c", "")
+}
+
+test "a style key ends the style it began, and typing goes on after it" {
+    for mark in ["**", "*", "~~", "`", "=="] {
+        let b = at_end("Say ")
+        b.toggle_wrap(mark, "")
+        b.type_text("bold")
+        b.toggle_wrap(mark, "")
+        b.type_text(" end")
+        assert b.text == "Say ${mark}bold$mark end"
+        let w = at_end("Say")
+        w.toggle_wrap(mark, "")
+        w.type_text("s")
+        assert w.text == "${mark}Says$mark"
+    }
+}
+
+test "styling over text that is partly styled leaves one pair of marks" {
+    assert styled("a **b** c", 0, 9, "**", "") == ("**a b c**", "a b c")
+    assert styled("a **b c** d", 0, 5, "**", "") == ("**a b c** d", "a b c")
+    assert styled("**a**b", 5, 6, "**", "") == ("**ab**", "ab")
+    assert styled("a **b c** d", 0, 5, "*", "") == ("*a **b c*** d", "a **b c**")
+    assert styled("see `x y` ok", 5, 6, "**", "") == ("see **`x y`** ok", "`x y`")
+}
+
+test "styles go on and off over several lines" {
+    for mark in ["**", "*", "~~", "`", "=="] {
+        let b = Buffer.open("- [ ] ich lüge 🩸\n\n# two\nthree é")
+        b.select(0, b.text.len())
+        b.toggle_wrap(mark, "")
+        assert b.text == "- [ ] ${mark}ich lüge 🩸$mark\n\n# ${mark}two$mark\n${mark}three é$mark"
+        b.toggle_wrap(mark, "")
+        assert b.text == "- [ ] ich lüge 🩸\n\n# two\nthree é"
+        b.undo_last()
+        b.undo_last()
+        assert !b.can_undo()
+    }
+}
+
+test "a style key pressed twice with nothing to style leaves nothing behind" {
+    let b = at_end("a ")
+    b.toggle_wrap("**", "")
+    assert b.text == "a ****" && b.caret == 4
+    b.toggle_wrap("**", "")
+    assert b.text == "a " && b.caret == 2
+    b.toggle_wrap("==", "🟡")
+    assert b.text == "a ==🟡=="
+    b.toggle_wrap("==", "🟡")
+    assert b.text == "a " && b.caret == 2
+}
+
+test "the link button takes a link off again" {
+    let b = Buffer.open("see [this](https://a.b/(x)) ok")
+    b.place(6, false)
+    b.insert_link()
+    assert b.text == "see this ok"
+    assert b.selected() == "this"
+    let two = Buffer.open("one\ntwo")
+    two.select(0, 7)
+    two.insert_link()
+    assert two.text == "[one](https://)\ntwo"
+}
+
+test "a list with an empty line in it turns back into plain text" {
+    let b = Buffer.open("a\n\nb")
+    b.select(0, 4)
+    b.set_block(.Bullet)
+    assert b.text == "- a\n\n- b"
+    b.set_block(.Bullet)
+    assert b.text == "a\n\nb"
+}
+
+test "a line picked with three clicks moves and indents without the line below it" {
+    let b = Buffer.open("- a\n- b\n- c")
+    b.select_line(0)
+    b.indent(true)
+    assert b.text == "    - a\n- b\n- c"
+    let m = Buffer.open("a\nb\nc")
+    m.select_line(0)
+    m.move_lines(true)
+    assert m.text == "b\na\nc"
+    m.move_lines(true)
+    assert m.text == "b\nc\na"
+    assert m.caret <= m.text.len()
+}
+
+test "return in the middle of a numbered list counts the rest on" {
+    let b = Buffer.open("1. a\n2. b\n    - in\n3. c\n7. d")
+    b.place(4, false)
+    b.newline(false)
+    assert b.text == "1. a\n2. \n3. b\n    - in\n4. c\n7. d"
+    assert b.caret == 8
+    b.undo_last()
+    assert b.text == "1. a\n2. b\n    - in\n3. c\n7. d"
+}
+
+test "dashes and curly quotes end a word, accents and curly apostrophes do not" {
+    let s = "“hello” now—don’t naïve"
+    let b = Buffer.open(s.clone())
+    b.select_word(5)
+    assert b.selected() == "hello"
+    assert s[word_before(s, s.len())..s.len()] == "naïve"
+    b.select_word((try s.find("don")).ok() ?? 0)
+    assert b.selected() == "don’t"
+    assert words("one—two “three”") == 3
+}
+
+test "replace all in a big note undoes completely" {
+    let b = Buffer.open("")
+    let text: str = ""
+    for i in 0..12000u64 { text.push("ink $i\n") }
+    b.paste(text)
+    assert b.replace_all("ink", "blood") == 12000
+    assert b.text.starts_with("blood 0\nblood 1\n") && b.text.ends_with("blood 11999\n")
+    b.undo_last()
+    assert b.text == text
+    b.redo_last()
+    assert b.text.ends_with("blood 11999\n")
+}
+
+test "the undo limit drops whole steps" {
+    let b = Buffer.open("")
+    for i in 0..5100u64 { b.begin(); b.replace(b.text.len(), b.text.len(), "a"); b.replace(b.text.len(), b.text.len(), "b") }
+    while b.can_undo() { b.undo_last() }
+    assert b.text.len() % 2 == 0
+    assert !b.text.is_empty()
+}
+
+test "an address pasted over two lines replaces them" {
+    let b = Buffer.open("a\nb")
+    b.select(0, 3)
+    b.paste("https://a.b")
+    assert b.text == "https://a.b"
+}
+
+test "pressing a highlighter twice at the end of a word leaves no marks, and pens never pile up" {
+    let b = at_end("a word")
+    b.toggle_wrap("==", "")
+    assert b.text == "a ==word=="
+    b.toggle_wrap("==", "🟡")
+    assert b.text == "a ==🟡word=="
+    b.toggle_wrap("==", "🟡")
+    assert b.text == "a word" && b.caret == 6
+    let c = at_end("a **b**")
+    c.toggle_wrap("**", "")
+    c.type_text("c")
+    assert c.text == "a **bc**"
+}

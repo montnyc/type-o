@@ -1,0 +1,33 @@
+Package {
+    name: "typeo"
+    version: "0.1.0"
+    entry: "typeo.main"
+    deps: [
+        Dep { name: "noise", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "ui.doc", source: .Blood }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "shader", source: .Blood }
+        Dep { name: "objc", source: .Blood, allow_ffi: true }
+    ]
+    // gpu.blood calls Metal, the Mac's way to the graphics card, and spell.blood its spelling checker.
+    ffi: Ffi {
+        symbols: [
+            "MTLCreateSystemDefaultDevice", "MTLCopyAllDevices", "count", "firstObject", "objc_*", "sel_registerName", "_Block_copy", "NSString", "stringWithUTF8String:",
+            "MTLCompileOptions", "MTLRenderPipelineDescriptor", "MTLRenderPassDescriptor", "MTLTextureDescriptor", "new", "setMathMode:",
+            "newCommandQueue", "newLibraryWithSource:options:completionHandler:", "newFunctionWithName:", "setVertexFunction:", "setFragmentFunction:",
+            "newRenderPipelineStateWithDescriptor:completionHandler:", "texture2DDescriptorWithPixelFormat:width:height:mipmapped:", "setUsage:", "setStorageMode:",
+            "newTextureWithDescriptor:", "colorAttachments", "objectAtIndexedSubscript:", "setPixelFormat:", "setTexture:", "setLoadAction:", "setStoreAction:",
+            "commandBuffer", "renderCommandEncoderWithDescriptor:", "setRenderPipelineState:", "setFragmentBytes:length:atIndex:", "setFragmentTexture:atIndex:", "replaceRegion:mipmapLevel:withBytes:bytesPerRow:",
+            "drawPrimitives:vertexStart:vertexCount:", "endEncoding", "commit", "status", "GPUStartTime", "GPUEndTime",
+            "NSSpellChecker", "sharedSpellChecker", "setAutomaticallyIdentifiesLanguages:", "checkSpellingOfString:startingAt:language:wrap:inSpellDocumentWithTag:wordCount:",
+            "guessesForWordRange:inString:language:inSpellDocumentWithTag:", "learnWord:", "UTF8String", "checkString:range:types:options:inSpellDocumentWithTag:orthography:wordCount:", "resultType", "range", "orthography",
+            "dominantLanguage", "availableLanguages", "userPreferredLanguages", "containsObject:",
+        ]
+        macos: Link { frameworks: ["Foundation", "Metal", "AppKit"] }
+    }
+}
